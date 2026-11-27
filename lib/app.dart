@@ -100,6 +100,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
   int page = 0;
   String query = '';
   bool _readingQr = false;
+  Future<String?>? _publicIp;
   static const labels = [
     'Connection',
     'Servers',
@@ -134,6 +135,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     vpn.addListener(changed);
     WidgetsBinding.instance.addObserver(this);
     vpn.setProbeForeground(true);
+    _updatePublicIp();
     unawaited(vpn.initialize());
     timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && connected) setState(() {});
@@ -149,10 +151,28 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
           defaultTargetPlatform == TargetPlatform.android &&
           state != AppLifecycleState.detached,
     );
+    if (state == AppLifecycleState.resumed && vpn.status.state == 'disconnected') {
+      _publicIp = null;
+      changed();
+    }
+  }
+
+  void _updatePublicIp() {
+    if (vpn.ready &&
+        vpn.bootError == null &&
+        vpn.status.state == 'disconnected' &&
+        !vpn.preview) {
+      _publicIp ??= vpn.readPublicIp();
+    } else {
+      _publicIp = null;
+    }
   }
 
   void changed() {
-    if (mounted) setState(() {});
+    if (mounted) {
+      _updatePublicIp();
+      setState(() {});
+    }
   }
 
   @override
@@ -771,6 +791,8 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     fastestAction: vpn.profiles.isEmpty ? null : fastestServerButton(),
     profile: vpn.connectionProfile,
     exitCountryCode: vpn.exitCountryCode,
+    exitIpAddress: vpn.exitIpAddress,
+    publicIp: _publicIp,
     onPower: !vpn.ready || (vpn.busy && !vpn.status.isConnecting && !connected)
         ? null
         : toggleConnection,

@@ -9,7 +9,7 @@ expected='130ea43d183f2740cea6fe0ffd43a775949863f47c706bf6d0094b42404eda8f'
 actual="$("$python_bin" -c 'import hashlib,sys; print(hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest())' "$archive")"
 [[ "$actual" == "$expected" ]] || { echo 'IKEv2 dependency checksum mismatch.' >&2; exit 1; }
 tar -xzf "$archive" -C "$core_dir"
-for protocol in netstack sstp softether masque ikev2 vless-xray vless-diagnostics; do
+for protocol in netstack sstp softether masque ikev2 vless-xray vless-diagnostics exit-ip; do
   patch="$project_dir/patches/sing-box-1.14.4-$protocol.patch"
   git -C "$core_dir" apply --check "$patch"
   git -C "$core_dir" apply "$patch"

@@ -100,6 +100,9 @@ async function main() {
     await page.route(`${address}api`, async route => {
       const request = route.request().postDataJSON();
       if (request.method !== 'fetchSubscription') return route.continue();
+      if (request.args.url === 'https://www.cloudflare.com/cdn-cgi/trace') {
+        return route.fulfill({ json: { result: { body: 'ip=192.0.2.42\n' } } });
+      }
       assert.equal(request.args.url, subscriptionUrl);
       downloads.push(request.args.url);
       return route.fulfill({json:{result:{body:'trojan://example-password@vpn.example.net:443#QR%20subscription'}}});

@@ -1,0 +1,105 @@
+diff --git a/experimental/clashapi/raah_location.go b/experimental/clashapi/raah_location.go
+index d7b036f..9dad60f 100644
+--- a/experimental/clashapi/raah_location.go
++++ b/experimental/clashapi/raah_location.go
+@@ -7,6 +7,7 @@ import (
+ 	"io"
+ 	"net"
+ 	"net/http"
++	"net/netip"
+ 	"strings"
+ 	"time"
+ 
+@@ -61,18 +62,21 @@ func getRaahLocation(server *Server) func(http.ResponseWriter, *http.Request) {
+ 		defer cancel()
+ 		stop := context.AfterFunc(r.Context(), cancel)
+ 		defer stop()
+-		country, err := raahLookupCountry(ctx, target)
++		country, ip, err := raahLookupExit(ctx, target)
+ 		if err != nil {
+ 			render.Status(r, http.StatusServiceUnavailable)
+ 			render.JSON(w, r, render.M{"code": "LOCATION_UNAVAILABLE", "message": "The connected country could not be verified."})
+ 			return
+ 		}
+-		// Never return the trace's address, request headers or other provider data.
+-		render.JSON(w, r, render.M{"countryCode": country})
++		result := render.M{"countryCode": country}
++		if ip != "" {
++			result["ipAddress"] = ip
++		}
++		render.JSON(w, r, result)
+ 	}
+ }
+ 
+-func raahLookupCountry(ctx context.Context, proxy adapter.Outbound) (string, error) {
++func raahLookupExit(ctx context.Context, proxy adapter.Outbound) (string, string, error) {
+ 	transport := &http.Transport{
+ 		Proxy:                  nil,
+ 		DisableCompression:     true,
+@@ -91,33 +95,45 @@ func raahLookupCountry(ctx context.Context, proxy adapter.Outbound) (string, err
+ 	client := &http.Client{Transport: transport, Timeout: raahLocationTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+ 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, raahLocationURL, nil)
+ 	if err != nil {
+-		return "", err
++		return "", "", err
+ 	}
+ 	response, err := client.Do(request)
+ 	if err != nil {
+-		return "", err
++		return "", "", err
+ 	}
+ 	defer response.Body.Close()
+ 	if response.StatusCode != http.StatusOK {
+-		return "", errors.New("location response unavailable")
++		return "", "", errors.New("location response unavailable")
+ 	}
+ 	body, err := io.ReadAll(io.LimitReader(response.Body, 4097))
+ 	if err != nil || len(body) > 4096 {
+-		return "", errors.New("invalid location response size")
++		return "", "", errors.New("invalid location response size")
+ 	}
+-	country := ""
++	country, ip := "", ""
++	var seenIP bool
+ 	for _, line := range strings.Split(string(body), "\n") {
++		if strings.HasPrefix(line, "ip=") {
++			if seenIP {
++				ip = ""
++				continue
++			}
++			seenIP = true
++			if addr, parseErr := netip.ParseAddr(strings.TrimSpace(strings.TrimPrefix(line, "ip="))); parseErr == nil &&
++				addr.Zone() == "" && addr.IsGlobalUnicast() && !addr.IsPrivate() {
++				ip = addr.String()
++			}
++		}
+ 		if !strings.HasPrefix(line, "loc=") {
+ 			continue
+ 		}
+ 		value := strings.TrimSpace(strings.TrimPrefix(line, "loc="))
+ 		if country != "" || len(value) != 2 || !strings.Contains(raahCountryCodes, " "+value+" ") {
+-			return "", errors.New("invalid location country")
++			return "", "", errors.New("invalid location country")
+ 		}
+ 		country = value
+ 	}
+ 	if country == "" {
+-		return "", errors.New("missing location country")
++		return "", "", errors.New("missing location country")
+ 	}
+-	return country, nil
++	return country, ip, nil
+ }
+diff --git a/experimental/clashapi/raah_location_test.go b/experimental/clashapi/raah_location_test.go
+index 01793bb..f88cde3 100644
+--- a/experimental/clashapi/raah_location_test.go
++++ b/experimental/clashapi/raah_location_test.go
+@@ -109,7 +109,7 @@ func TestRaahLocationThroughSelectedOutbound(t *testing.T) {
+ 	}
+ 	response := raahLocationRequest(proxy, pool, true)
+ 	var body map[string]string
+-	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &body) != nil || len(body) != 1 || body["countryCode"] != "DE" {
++	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &body) != nil || len(body) != 2 || body["countryCode"] != "DE" || body["ipAddress"] != "192.0.2.77" {
+ 		t.Fatalf("location response invalid: %d %s", response.Code, response.Body)
+ 	}
+ 	if requests.Load() != 1 || proxy.calls.Load() != 1 {

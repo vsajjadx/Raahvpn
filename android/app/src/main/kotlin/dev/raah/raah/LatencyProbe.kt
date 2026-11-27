@@ -240,8 +240,8 @@ object LatencyProbe {
                             check(!completed.get() && service?.latencySession === session && VpnRuntime.isGeneration(probeSession.generation))
                             stage.set(ProbeStage.PROTECT)
                             ProbeSockets.protectControlSocket(socket) { service!!.protect(it) }
-                            val countryCode = countryLocation(socket, probeSession) { stage.set(it) }
-                            finish(mapOf("kind" to kind, "state" to "ok", "countryCode" to countryCode))
+                            val location = exitLocation(socket, probeSession) { stage.set(it) }
+                            finish(mapOf("kind" to kind, "state" to "ok") + location)
                         } finally {
                             controlSocket.compareAndSet(socket, null)
                         }
@@ -296,11 +296,18 @@ object LatencyProbe {
         return milliseconds.toInt()
     }
 
-    internal fun countryLocation(socket: Socket, session: Session, onStage: (ProbeStage) -> Unit = {}): String {
-        val value = controlResponse(socket, session, "raah-location", onStage).get("countryCode")
+    private fun exitLocation(socket: Socket, session: Session, onStage: (ProbeStage) -> Unit): Map<String, String> {
+        val body = controlResponse(socket, session, "raah-location", onStage)
+        val value = body.get("countryCode")
         check(value is String && Regex("[A-Z]{2}").matches(value))
         check(value in java.util.Locale.getISOCountries())
-        return value
+        val ip = body.opt("ipAddress") as? String
+        return buildMap {
+            put("countryCode", value)
+            if (ip != null && Regex("[0-9a-fA-F:.]{2,45}").matches(ip)) {
+                put("ipAddress", ip)
+            }
+        }
     }
 
     private fun controlResponse(socket: Socket, session: Session, endpoint: String, onStage: (ProbeStage) -> Unit): JSONObject {

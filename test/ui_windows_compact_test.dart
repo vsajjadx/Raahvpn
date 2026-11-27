@@ -23,7 +23,9 @@ void main() {
       final runtime = _TestTunnel();
       final controller = VpnController(
         runtime: runtime,
-        countryProbe: () async => 'JP',
+        connectionIdentityProbe: () async =>
+            (countryCode: 'JP', ipAddress: '2001:db8::77'),
+        publicIpProbe: () async => '192.0.2.42',
         latencyProbe: (_) async =>
             const LatencyResult(state: 'ok', milliseconds: 42),
       );
@@ -38,6 +40,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byTooltip('Connect').hitTestable(), findsOneWidget);
+      expect(find.text('Public IP  192.0.2.42'), findsOneWidget);
+      expect(find.text('VPN IP  2001:db8::77'), findsNothing);
       expect(find.byTooltip('Import QR code').hitTestable(), findsOneWidget);
       expect(
         find.byTooltip('Add profile or subscription').hitTestable(),
@@ -71,6 +75,15 @@ void main() {
       await tester.tap(find.byTooltip('Connect').hitTestable());
       await tester.pumpAndSettle();
       expect(find.text('Connected'), findsOneWidget);
+      expect(find.text('Public IP  192.0.2.42'), findsNothing);
+      expect(find.text('VPN IP  2001:db8::77'), findsOneWidget);
+      final country = find.text('Japan');
+      final timer = find.textContaining(RegExp(r'^\d{2}:\d{2}:\d{2}$'));
+      expect(country, findsOneWidget);
+      expect(
+        tester.getTopLeft(country).dy,
+        greaterThan(tester.getBottomLeft(timer).dy - 1),
+      );
       final background = find.byKey(
         const ValueKey('connection-country-background'),
       );
@@ -94,6 +107,9 @@ void main() {
       await tester.tap(find.byTooltip('Disconnect').hitTestable());
       await tester.pumpAndSettle();
       expect(flag, findsNothing);
+      expect(find.text('VPN IP  2001:db8::77'), findsNothing);
+      expect(find.text('Japan'), findsNothing);
+      expect(find.text('Public IP  192.0.2.42'), findsOneWidget);
       runtime.error = 'The VPN engine stopped. (Engine exit code 1.)';
       await tester.tap(find.byTooltip('Connect').hitTestable());
       await tester.pumpAndSettle();

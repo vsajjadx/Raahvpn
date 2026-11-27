@@ -87,7 +87,7 @@ async function main() {
     await page.route(`${address}api`, async route => {
       const request = route.request().postDataJSON();
       if (request.method === 'probeLatency') {
-        if (request.args.locate) return route.fulfill({json:{result:{kind:'location',state:'ok',countryCode:'NL'}}});
+        if (request.args.locate) return route.fulfill({json:{result:{kind:'location',state:'ok',countryCode:'NL',ipAddress:'2001:db8::77'}}});
         if (request.args.connected) return route.fulfill({json:{result: healthy ? {kind:'https',state:'ok',milliseconds:87} : {kind:'https',state:'failed',message:'Test fixture: HTTPS response unavailable.'}}});
         const config = JSON.parse(request.args.config);
         assert(config.dns && config.outbounds);
@@ -99,6 +99,9 @@ async function main() {
       if (request.method === 'disconnect') {tunnelState={state:'disconnected'};return route.fulfill({json:{result:tunnelState}});}
       if (request.method === 'status') return route.fulfill({json:{result:tunnelState}});
       if (request.method !== 'fetchSubscription') return route.continue();
+      if (request.args.url === 'https://www.cloudflare.com/cdn-cgi/trace') {
+        return route.fulfill({ json: { result: { body: 'ip=192.0.2.42\n' } } });
+      }
       assert.equal(request.args.url, 'https://example.com/sub/test');
       downloads++;
       const payload = Buffer.from('vless://11111111-1111-4111-8111-111111111111@one.example:443?security=tls&headerType=none#One\n' +
@@ -107,6 +110,7 @@ async function main() {
     });
     await page.goto(address, {waitUntil:'networkidle'});
     await showSemantics(page);
+    await page.getByText('Public IP  192.0.2.42', {exact:true}).waitFor();
     await page.getByRole('button', {name: 'Add profile', exact:true}).first().click();
     await page.getByRole('textbox', {name:'Profile name (optional)',exact:true}).click();
     await page.waitForTimeout(200);
@@ -161,11 +165,15 @@ async function main() {
         (node.getAttribute('aria-label') || '').includes('Netherlands. VPN exit country.'),
     ));
     await exitFlag;
+    await page.getByText('VPN IP  2001:db8::77', {exact:true}).waitFor();
+    assert.equal(await page.getByText('Public IP  192.0.2.42', {exact:true}).count(),0);
     await page.mouse.move(360, 245);
     await page.waitForTimeout(250);
     await page.screenshot({path:path.join(project,'dist/real-delay-connected.png')});
     await page.getByRole('button',{name:'Disconnect',exact:true}).click();
     await page.getByText('Disconnected',{exact:true}).waitFor();
+    await page.getByText('Public IP  192.0.2.42', {exact:true}).waitFor();
+    assert.equal(await page.getByText('VPN IP  2001:db8::77',{exact:true}).count(),0);
     assert.equal(await page.getByText('87 ms',{exact:true}).count(),0);
     connectError = {code:'RUNTIME_ERROR',message:'Could not securely manage the VPN engine process.'};
     await page.getByRole('button',{name:'Connect',exact:true}).click();

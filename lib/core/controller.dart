@@ -24,11 +24,18 @@ class VpnController extends ChangeNotifier {
     Future<SubscriptionResponse> Function(String)? subscriptionFetcher,
     LatencyProbe? latencyProbe,
     Future<String?> Function()? countryProbe,
+    Future<ConnectionIdentity?> Function()? connectionIdentityProbe,
+    Future<String?> Function()? publicIpProbe,
     this._failoverConfirmationDelay = const Duration(seconds: 8),
   }) : _runtime = runtime ?? createVpnRuntime(),
        _subscriptionFetcher = subscriptionFetcher ?? fetchSubscription,
        _latencyProbe = latencyProbe ?? probeLatency,
-       _countryProbe = countryProbe ?? probeConnectionCountry,
+       _connectionIdentityProbe =
+           connectionIdentityProbe ??
+           (countryProbe == null
+               ? probeConnectionIdentity
+               : () async => (countryCode: await countryProbe(), ipAddress: null)),
+       _publicIpProbe = publicIpProbe ?? probePublicIp,
        _secureStorage =
            secureStorage ??
            const FlutterSecureStorage(
@@ -36,7 +43,9 @@ class VpnController extends ChangeNotifier {
            );
 
   final LatencyProbe _latencyProbe;
-  final Future<String?> Function() _countryProbe;
+  final Future<ConnectionIdentity?> Function() _connectionIdentityProbe;
+  final Future<String?> Function() _publicIpProbe;
+  Future<String?> readPublicIp() => _publicIpProbe();
   final Duration _failoverConfirmationDelay;
   Timer? _failoverConfirmation;
   bool _liveConnectionVerified = false;
@@ -49,6 +58,8 @@ class VpnController extends ChangeNotifier {
   int? _countryAttemptEpoch;
   String? _exitCountryCode;
   String? get exitCountryCode => _exitCountryCode;
+  String? _exitIpAddress;
+  String? get exitIpAddress => _exitIpAddress;
   final Map<String, (VpnProfile, LatencyResult)> _profileLatency = {};
   // Windows has two candidate slots. Android shares three workers with live probes.
   static const int _candidateProbeLimit = 2;
@@ -504,27 +515,30 @@ class VpnController extends ChangeNotifier {
       level: result.successful ? 'info' : 'warning',
     );
     _notify();
-    if (result.successful) unawaited(_findExitCountry(epoch));
+    if (result.successful) unawaited(_findExitIdentity(epoch));
     return result;
   }
 
-  Future<void> _findExitCountry(int epoch) async {
-    if (_exitCountryCode != null || _countryAttemptEpoch == epoch) return;
+  Future<void> _findExitIdentity(int epoch) async {
+    if (_countryAttemptEpoch == epoch) return;
     _countryAttemptEpoch = epoch;
-    final String? country;
+    final ConnectionIdentity? identity;
     try {
-      country = await _countryProbe().timeout(const Duration(seconds: 9));
+      identity = await _connectionIdentityProbe().timeout(const Duration(seconds: 9));
     } catch (_) {
       return;
     }
     if (_disposed ||
         epoch != _latencyEpoch ||
         !_status.isConnected ||
-        country == null ||
-        !RegExp(r'^[A-Z]{2}$').hasMatch(country)) {
+        identity == null) {
       return;
     }
-    _exitCountryCode = country;
+    final country = identity.countryCode;
+    if (country != null && RegExp(r'^[A-Z]{2}$').hasMatch(country)) {
+      _exitCountryCode = country;
+    }
+    _exitIpAddress = identity.ipAddress;
     _notify();
   }
 
@@ -1246,7 +1260,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.23',
+    'appVersion': '0.3.24',
     'platform': preview
         ? 'browser'
         : desktopHost
@@ -1652,6 +1666,7 @@ class VpnController extends ChangeNotifier {
       _liveConnectionVerified = false;
       _failoverAttempted = false;
       _exitCountryCode = null;
+      _exitIpAddress = null;
       ++_latencyEpoch;
       _latencyTimer?.cancel();
       _connectionLatency = null;

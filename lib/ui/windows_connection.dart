@@ -19,6 +19,8 @@ class WindowsConnection extends StatelessWidget {
     this.internetVerified,
     this.diagnostic,
     this.exitCountryCode,
+    this.exitIpAddress,
+    this.publicIp,
   });
 
   final Widget? latency;
@@ -26,6 +28,8 @@ class WindowsConnection extends StatelessWidget {
   final bool? internetVerified;
   final String? diagnostic;
   final String? exitCountryCode;
+  final String? exitIpAddress;
+  final Future<String?>? publicIp;
   final VpnStatus status;
   final String elapsed;
   final VpnProfile? profile;
@@ -57,6 +61,20 @@ class WindowsConnection extends StatelessWidget {
       'disconnecting' => 'Disconnecting',
       _ => profile == null ? 'Add profile' : 'Connect',
     };
+    final stateIcon = Icon(
+      connected ? Icons.verified_user_outlined : Icons.shield_outlined,
+      color: accent,
+      size: 19,
+    );
+    final stateText = Text(
+      stateLabel,
+      style: const TextStyle(
+        color: Color(0xfff1f5fb),
+        fontSize: 24,
+        fontWeight: FontWeight.w700,
+        height: 1.18,
+      ),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -93,23 +111,19 @@ class WindowsConnection extends StatelessWidget {
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Icon(
-                              connected
-                                  ? Icons.verified_user_outlined
-                                  : Icons.shield_outlined,
-                              color: accent,
-                              size: 19,
-                            ),
-                            const SizedBox(height: 5),
-                            Text(
-                              stateLabel,
-                              style: const TextStyle(
-                                color: Color(0xfff1f5fb),
-                                fontSize: 24,
-                                fontWeight: FontWeight.w700,
-                                height: 1.18,
-                              ),
-                            ),
+                            if (connected)
+                              Row(
+                                children: [
+                                  stateIcon,
+                                  const SizedBox(width: 6),
+                                  Expanded(child: stateText),
+                                ],
+                              )
+                            else ...[
+                              stateIcon,
+                              const SizedBox(height: 5),
+                              stateText,
+                            ],
                             if (connected)
                               Wrap(
                                 spacing: 6,
@@ -125,6 +139,44 @@ class WindowsConnection extends StatelessWidget {
                                     ),
                                   ?latency,
                                 ],
+                              ),
+                            if (connected && location?.verified == true)
+                              Text(
+                                location!.label,
+                                style: TextStyle(
+                                  color: accent,
+                                  fontSize: 12,
+                                  height: 1.18,
+                                ),
+                              ),
+                            if (connected && exitIpAddress != null)
+                              Text(
+                                'VPN IP  $exitIpAddress',
+                                style: const TextStyle(
+                                  color: Color(0xfff1f5fb),
+                                  fontSize: 12,
+                                  height: 1.18,
+                                ),
+                              ),
+                            if (status.state == 'disconnected' &&
+                                publicIp != null)
+                              FutureBuilder<String?>(
+                                future: publicIp,
+                                builder: (context, snapshot) {
+                                  final address = snapshot.data;
+                                  if (address == null ||
+                                      snapshot.connectionState !=
+                                          ConnectionState.done) {
+                                    return const SizedBox.shrink();
+                                  }
+                                  return Text(
+                                    'Public IP  $address',
+                                    style: TextStyle(
+                                      color: accent,
+                                      fontSize: 12,
+                                    ),
+                                  );
+                                },
                               ),
                           ],
                         ),

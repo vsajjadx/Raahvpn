@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ type LatencyResult struct {
 	Milliseconds *int64 `json:"milliseconds,omitempty"`
 	Message      string `json:"message,omitempty"`
 	CountryCode  string `json:"countryCode,omitempty"`
+	IPAddress    string `json:"ipAddress,omitempty"`
 }
 
 func latencyUnavailable() LatencyResult {
@@ -74,10 +76,15 @@ func (s *latencySession) locate(ctx context.Context) LatencyResult {
 		if response.StatusCode == http.StatusOK {
 			var payload struct {
 				CountryCode string `json:"countryCode"`
+				IPAddress   string `json:"ipAddress"`
 			}
 			body, readErr := io.ReadAll(io.LimitReader(response.Body, 4097))
 			if readErr == nil && len(body) <= 4096 && json.Unmarshal(body, &payload) == nil && validCountryCode(payload.CountryCode) {
 				result = LatencyResult{Kind: "location", State: "ok", CountryCode: payload.CountryCode}
+				if address, err := netip.ParseAddr(payload.IPAddress); err == nil &&
+					address.Zone() == "" && address.IsGlobalUnicast() && !address.IsPrivate() {
+					result.IPAddress = address.String()
+				}
 			}
 		}
 	}

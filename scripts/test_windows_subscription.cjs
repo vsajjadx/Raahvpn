@@ -84,6 +84,9 @@ async function main() {
     await page.route(`${address}api`, async route => {
       const request = route.request().postDataJSON();
       if (request.method !== 'fetchSubscription') return route.continue();
+      if (request.args.url === 'https://www.cloudflare.com/cdn-cgi/trace') {
+        return route.fulfill({ json: { result: { body: 'ip=192.0.2.42\n' } } });
+      }
       const url = request.args.url;
       assert(['https://example.com/sub/test', 'https://example.com/sub/second'].includes(url));
       downloads.push(url);

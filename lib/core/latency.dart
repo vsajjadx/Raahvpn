@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'latency_web.dart' if (dart.library.io) 'latency_io.dart' as platform;
+import 'subscription_fetcher.dart';
 
 typedef LatencyProbe = Future<LatencyResult> Function(
   Map<String, dynamic> args,
@@ -39,8 +42,10 @@ Future<LatencyResult> probeLatency(Map<String, dynamic> args) async {
   }
 }
 
-/// Ask the active engine for the exit country through its selected outbound.
-Future<String?> probeConnectionCountry() async {
+typedef ConnectionIdentity = ({String? countryCode, String? ipAddress});
+
+/// Ask the active engine to measure the exit through its selected outbound.
+Future<ConnectionIdentity?> probeConnectionIdentity() async {
   try {
     final value = await platform.probeLatency({
       'connected': true,
@@ -48,10 +53,53 @@ Future<String?> probeConnectionCountry() async {
     });
     if (value is! Map || value['state'] != 'ok') return null;
     final country = value['countryCode'];
-    return country is String && RegExp(r'^[A-Z]{2}$').hasMatch(country)
-        ? country
+    return (
+      countryCode: country is String && RegExp(r'^[A-Z]{2}$').hasMatch(country)
+          ? country
+          : null,
+      ipAddress: _ipAddress(value['ipAddress']),
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Fetch only the current public IP from the same service the VPN engine uses.
+Future<String?> probePublicIp() async {
+  try {
+    final response = await fetchSubscription(
+      'https://www.cloudflare.com/cdn-cgi/trace',
+    ).timeout(const Duration(seconds: 7));
+    if (response.body.length > 4096) return null;
+    final fields = const LineSplitter()
+        .convert(response.body)
+        .where((line) => line.startsWith('ip='));
+    return fields.length == 1
+        ? _ipAddress(fields.single.substring(3).trim())
         : null;
   } catch (_) {
     return null;
   }
+}
+
+String? _ipAddress(Object? value) {
+  if (value is! String || !RegExp(r'^[0-9a-fA-F:.]{2,45}$').hasMatch(value)) {
+    return null;
+  }
+  if (value.contains(':')) {
+    try {
+      Uri.parseIPv6Address(value);
+      return value;
+    } on FormatException {
+      return null;
+    }
+  }
+  final parts = value.split('.');
+  return parts.length == 4 &&
+          parts.every(
+            (part) =>
+                RegExp(r'^\d{1,3}$').hasMatch(part) && int.parse(part) <= 255,
+          )
+      ? value
+      : null;
 }

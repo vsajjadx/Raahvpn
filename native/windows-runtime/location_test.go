@@ -16,11 +16,11 @@ func TestLocationUsesAuthenticatedActiveOutbound(t *testing.T) {
 		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer private-test-key" || r.URL.EscapedPath() != "/proxies/proxy%20%2F%20selected/raah-location" || r.URL.RawQuery != "" {
 			t.Error("location did not use the selected authenticated local API endpoint")
 		}
-		w.Write([]byte(`{"countryCode":"NL","ip":"private-address","message":"private-secret"}`))
+		w.Write([]byte(`{"countryCode":"NL","ipAddress":"2001:db8::77","ip":"private-address","message":"private-secret"}`))
 	}))
 	defer server.Close()
 	got := testSession(server, context.Background()).locate(context.Background())
-	if got.Kind != "location" || got.State != "ok" || got.CountryCode != "NL" || got.Milliseconds != nil || got.Message != "" {
+	if got.Kind != "location" || got.State != "ok" || got.CountryCode != "NL" || got.IPAddress != "2001:db8::77" || got.Milliseconds != nil || got.Message != "" {
 		t.Fatalf("unexpected location result: %+v", got)
 	}
 	encoded, _ := json.Marshal(got)
