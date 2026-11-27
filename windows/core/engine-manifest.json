@@ -1,0 +1,37 @@
+{
+  "engine": "sing-box",
+  "version": "1.14.4",
+  "platform": "windows-amd64",
+  "source_commit": "c005f35300ce76427dc285481ec5695f5b179cd2",
+  "source_archive_sha256": "42a0b10a9bf456a98a0ee44ca998398d201ad15e73b1726d131e34380bf102ef",
+  "app_patch": "sing-box-1.14.4-clash-delay-context.patch",
+  "app_patch_sha256": "a215bf7a29e44093908acaa5f889add1dd3e4ee6efdd37f9eec73c2fe401b8e3",
+  "tor_patch": "sing-box-1.14.4-bundled-tor.patch",
+  "tor_patch_sha256": "892695966d1774b9c24351efd286980bedbfec0e66b2a7a65e73be805b0711e9",
+  "tor_wfp_source_sha256": {
+    "api_windows.go": "f5e0f7dbd4162a7f61063586c501d29d0f0ff76f00cc7f4231193653625bcb6e",
+    "constants.go": "6c493373a99056d60eb2fa3c36575596846a8b2d8b29029458e167a573cb4729",
+    "types_windows.go": "ba7f977bc973bfb9d1c240f1cb8482f8f3aca08f870d20fcb86067de03c2b5a5"
+  },
+  "build_tags": "with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,with_tailscale,with_ccm,with_ocm,with_cloudflared,with_naive_outbound,with_purego,with_usbip,with_openvpn,with_openconnect,badlinkname,tfogo_checklinkname0",
+  "build_ldflags": "-X github.com/sagernet/sing-box/constant.Version=1.14.4 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=",
+  "go_version": "go version go1.25.5 linux/amd64",
+  "cgo_enabled": false,
+  "cronet_source_commit": "0d28acc44093df24b2526dea3d6ffefd6b0a54f0",
+  "wintun": "0.14.1 embedded by sing-tun; no external wintun.dll required",
+  "files": {
+    "sing-box.exe": "de0a085ee95655dcc37711cc6fec9c2344a31fa496a48524fc4a10d72e412433",
+    "libcronet.dll": "3217c6260fbca5f16072e0b79735742f40109a63bb0ff88fd6b96dd6b54a2928",
+    "LICENSE": "650d5e3b99a446fb38e820fa87a49562e0c79eab868fff58618ac487a58e554c",
+    "tor/tor.exe": "a6fddb8087ece9e931b565a7289ed9e4da593c4d76db2ce16406884e83dd82b9",
+    "tor/tor-runtime-manifest.json": "2f55cd6f50b20276f1bf4c4aed30d7190a0e9628a067a4125eea2120210f91ba"
+  },
+  "bundled_protocol_patches": {
+    "netstack": "48c126078e6e5f3b24caea0e7fc13d04b7107f314a38587bf2d9bd98dd4d3bea",
+    "sstp": "a7fc06d3bfbffc7f43fc92f1abc0f254c9980ba6e2d279afbad13c78acfd75b1",
+    "softether": "6a11a196e360e1da64cb20e9ee5745c4807fb2fe51573933546449a68f2e8573",
+    "masque": "8aaf1bc955a635f3289e781d787761cdbbb04cc0da5b11b237959436feede211",
+    "ikev2": "2c6a87c4d0e1342ef6ce3eb0fd1e728613b0e5337477dcbbf521be890ee20efc"
+  },
+  "ikev2_dependencies_sha256": "130ea43d183f2740cea6fe0ffd43a775949863f47c706bf6d0094b42404eda8f"
+}

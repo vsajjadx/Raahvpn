@@ -1,0 +1,1638 @@
+diff --git a/constant/proxy.go b/constant/proxy.go
+index d42e5d9..9e19a28 100644
+--- a/constant/proxy.go
++++ b/constant/proxy.go
+@@ -29,6 +29,7 @@ const (
+ 	TypeOpenConnect        = "openconnect"
+ 	TypeOpenVPNClient      = "openvpn-client"
+ 	TypeOpenVPNServer      = "openvpn-server"
++	TypeMasque             = "masque"
+ 	TypeTailscale          = "tailscale"
+ 	TypeCloudflared        = "cloudflared"
+ 	TypeDERP               = "derp"
+@@ -108,6 +109,8 @@ func ProxyDisplayName(proxyType string) string {
+ 		return "OpenVPN Client"
+ 	case TypeOpenVPNServer:
+ 		return "OpenVPN Server"
++	case TypeMasque:
++		return "MASQUE"
+ 	case TypeTailscale:
+ 		return "Tailscale"
+ 	case TypeCloudflared:
+diff --git a/include/raah_masque.go b/include/raah_masque.go
+new file mode 100644
+index 0000000..ff23194
+--- /dev/null
++++ b/include/raah_masque.go
+@@ -0,0 +1,12 @@
++//go:build with_quic && with_gvisor
++
++package include
++
++import (
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/protocol/masque"
++)
++
++func registerMasqueOutbound(registry *outbound.Registry) {
++	masque.RegisterOutbound(registry)
++}
+diff --git a/include/raah_masque_stub.go b/include/raah_masque_stub.go
+new file mode 100644
+index 0000000..67d5c94
+--- /dev/null
++++ b/include/raah_masque_stub.go
+@@ -0,0 +1,21 @@
++//go:build !with_quic || !with_gvisor
++
++package include
++
++import (
++	"context"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	E "github.com/sagernet/sing/common/exceptions"
++)
++
++func registerMasqueOutbound(registry *outbound.Registry) {
++	outbound.Register[option.MASQUEOutboundOptions](registry, C.TypeMasque,
++		func(context.Context, adapter.Router, log.ContextLogger, string, option.MASQUEOutboundOptions) (adapter.Outbound, error) {
++			return nil, E.New("MASQUE is not included in this build, rebuild with -tags with_quic,with_gvisor")
++		})
++}
+diff --git a/include/raah_masque_test.go b/include/raah_masque_test.go
+new file mode 100644
+index 0000000..0b7fd12
+--- /dev/null
++++ b/include/raah_masque_test.go
+@@ -0,0 +1,33 @@
++//go:build with_quic && with_gvisor
++
++package include
++
++import (
++	"context"
++	"testing"
++
++	"github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json"
++	"github.com/sagernet/sing/service"
++)
++
++func TestRaahMasqueOptions(t *testing.T) {
++	for _, config := range []string{
++		`{"outbounds":[{"type":"masque","tag":"vpn","server":"127.0.0.1","local_address":["10.40.0.2/32"],"mtu":1280}],"route":{"final":"vpn"}}`,
++		`{"outbounds":[{"type":"masque","tag":"vpn","server":"127.0.0.1","server_port":443,"mode":"connect-udp","uri":"https://proxy.test/m{?target_host,target_port}"}],"route":{"final":"vpn"}}`,
++	} {
++		ctx := Context(service.ContextWithDefaultRegistry(context.Background()))
++		options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(config))
++		if err != nil {
++			t.Fatal(err)
++		}
++		instance, err := box.New(box.Options{Context: service.ExtendContext(ctx), Options: options})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := instance.Close(); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
+diff --git a/include/registry.go b/include/registry.go
+index 9bb9220..8e5263f 100644
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -102,6 +102,7 @@ func OutboundRegistry() *outbound.Registry {
+ 	anytls.RegisterOutbound(registry)
+ 
+ 	registerQUICOutbounds(registry)
++	registerMasqueOutbound(registry)
+ 	registerStubForRemovedOutbounds(registry)
+ 
+ 	return registry
+diff --git a/option/masque.go b/option/masque.go
+new file mode 100644
+index 0000000..4b38637
+--- /dev/null
++++ b/option/masque.go
+@@ -0,0 +1,18 @@
++package option
++
++import (
++	"net/netip"
++
++	"github.com/sagernet/sing/common/json/badoption"
++)
++
++type MASQUEOutboundOptions struct {
++	DialerOptions
++	ServerOptions
++	Mode         string                           `json:"mode,omitempty" enum:"connect-ip,connect-udp"`
++	URI          string                           `json:"uri,omitempty"`
++	Token        string                           `json:"token,omitempty"`
++	LocalAddress badoption.Listable[netip.Prefix] `json:"local_address,omitempty"`
++	MTU          uint32                           `json:"mtu,omitempty"`
++	OutboundTLSOptionsContainer
++}
+diff --git a/protocol/masque/outbound.go b/protocol/masque/outbound.go
+new file mode 100644
+index 0000000..30b5d8a
+--- /dev/null
++++ b/protocol/masque/outbound.go
+@@ -0,0 +1,142 @@
++//go:build with_quic && with_gvisor
++
++package masque
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"net/url"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/common/dialer"
++	"github.com/sagernet/sing-box/common/iponly"
++	"github.com/sagernet/sing-box/common/tls"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/transport/masque"
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++)
++
++type Outbound struct {
++	outbound.Adapter
++	logger    log.ContextLogger
++	client    *masque.Client
++	dnsRouter adapter.DNSRouter
++	udpOnly   bool
++}
++
++var (
++	_ adapter.InterfaceUpdateListener    = (*Outbound)(nil)
++	_ dialer.PacketDialerWithDestination = (*Outbound)(nil)
++)
++
++func RegisterOutbound(registry *outbound.Registry) {
++	outbound.Register[option.MASQUEOutboundOptions](registry, C.TypeMasque, NewOutbound)
++}
++
++func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MASQUEOutboundOptions) (adapter.Outbound, error) {
++	if options.ServerPort == 0 {
++		options.ServerPort = 443
++	}
++	if options.TLS == nil {
++		options.TLS = &option.OutboundTLSOptions{Enabled: true}
++	}
++	if !options.TLS.Enabled {
++		return nil, C.ErrTLSRequired
++	}
++	tlsServer := options.Server
++	if uri, err := url.Parse(options.URI); err == nil && uri.Hostname() != "" {
++		tlsServer = uri.Hostname()
++	}
++	tlsConfig, err := tls.NewClient(ctx, logger, tlsServer, *options.TLS)
++	if err != nil {
++		return nil, err
++	}
++	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
++	if err != nil {
++		return nil, err
++	}
++	client, err := masque.NewClient(ctx, outboundDialer, tlsConfig, masque.Options{
++		Server: options.ServerOptions.Build(), Mode: options.Mode,
++		URI: options.URI, Token: options.Token, LocalAddress: options.LocalAddress, MTU: options.MTU,
++	})
++	if err != nil {
++		return nil, err
++	}
++	udpOnly := options.Mode == masque.ConnectUDP
++	networks := []string{N.NetworkTCP, N.NetworkUDP}
++	if udpOnly {
++		networks = []string{N.NetworkUDP}
++	}
++	return &Outbound{
++		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeMasque, tag, networks, options.DialerOptions),
++		logger:    logger,
++		client:    client,
++		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
++		udpOnly:   udpOnly,
++	}, nil
++}
++
++func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	o.logger.InfoContext(ctx, "outbound ", network, " connection to ", destination)
++	if !o.udpOnly && destination.IsDomain() {
++		addresses, err := o.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
++		if err != nil {
++			return nil, err
++		}
++		return N.DialSerial(ctx, o.client, network, destination, addresses)
++	}
++	return o.client.DialContext(ctx, network, destination)
++}
++
++func (o *Outbound) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
++	o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
++	if o.udpOnly {
++		conn, err := o.client.ListenPacket(ctx, destination)
++		return conn, destination.Addr, err
++	}
++	if destination.IsDomain() {
++		addresses, err := o.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
++		if err != nil {
++			return nil, netip.Addr{}, err
++		}
++		conn, address, err := N.ListenSerial(ctx, o.client, destination, addresses)
++		if err != nil {
++			return nil, netip.Addr{}, err
++		}
++		return iponly.NewPacketConn(o.logger, conn), address, nil
++	}
++	conn, err := o.client.ListenPacket(ctx, destination)
++	if err != nil {
++		return nil, netip.Addr{}, err
++	}
++	return iponly.NewPacketConn(o.logger, conn), destination.Addr, nil
++}
++
++func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	conn, address, err := o.ListenPacketWithDestination(ctx, destination)
++	if err != nil {
++		return nil, err
++	}
++	if destination.IsDomain() && address.IsValid() {
++		return bufio.NewNATPacketConn(bufio.NewPacketConn(conn), M.SocksaddrFrom(address, destination.Port), destination), nil
++	}
++	return conn, nil
++}
++
++func (o *Outbound) InterfaceUpdated(context.Context) {
++	o.client.Reset()
++}
++
++func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	if stage == adapter.StartStateInitialize {
++		scope.Add(o.client.Close)
++	}
++	return nil
++}
+diff --git a/transport/masque/client.go b/transport/masque/client.go
+new file mode 100644
+index 0000000..b66c36b
+--- /dev/null
++++ b/transport/masque/client.go
+@@ -0,0 +1,260 @@
++//go:build with_quic && with_gvisor
++
++package masque
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"net/netip"
++	"strings"
++	"time"
++
++	"github.com/sagernet/quic-go"
++	"github.com/sagernet/quic-go/http3"
++	qtls "github.com/sagernet/sing-quic"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/common/tls"
++
++	"golang.org/x/sync/semaphore"
++)
++
++const (
++	ConnectIP  = "connect-ip"
++	ConnectUDP = "connect-udp"
++
++	defaultMTU      = 1280
++	requestTimeout  = 10 * time.Second
++	quicHeaderSpace = 51
++)
++
++type Options struct {
++	Server       M.Socksaddr
++	Mode         string
++	URI          string
++	Token        string
++	LocalAddress []netip.Prefix
++	MTU          uint32
++}
++
++type Client struct {
++	ctx       context.Context
++	cancel    context.CancelFunc
++	dialer    N.Dialer
++	tls       tls.Config
++	options   Options
++	setupLock *semaphore.Weighted
++	carrier   *carrier
++	tunnel    *ipTunnel
++}
++
++type carrier struct {
++	socket net.Conn
++	quic   *quic.Conn
++	http3  *http3.ClientConn
++}
++
++var _ N.Dialer = (*Client)(nil)
++
++func NewClient(ctx context.Context, dialer N.Dialer, tlsConfig tls.Config, options Options) (*Client, error) {
++	if !options.Server.IsValid() || options.Server.Port == 0 {
++		return nil, errors.New("MASQUE requires a proxy server and port")
++	}
++	if options.Mode == "" {
++		options.Mode = ConnectIP
++	}
++	switch options.Mode {
++	case ConnectIP:
++		seen := make(map[netip.Addr]bool)
++		for _, p := range options.LocalAddress {
++			if !p.IsValid() || p.Addr().IsUnspecified() || p.Addr().IsMulticast() || p.Addr().Is4In6() {
++				return nil, errors.New("invalid MASQUE local address")
++			}
++			if seen[p.Addr()] {
++				return nil, errors.New("duplicate MASQUE local address")
++			}
++			seen[p.Addr()] = true
++		}
++		if options.MTU == 0 {
++			options.MTU = defaultMTU
++		}
++		if options.MTU < defaultMTU || options.MTU > 1400 {
++			return nil, errors.New("MASQUE MTU must be between 1280 and 1400")
++		}
++	case ConnectUDP:
++		if len(options.LocalAddress) != 0 || options.MTU != 0 {
++			return nil, errors.New("local_address and mtu apply only to CONNECT-IP")
++		}
++	default:
++		return nil, errors.New("unknown MASQUE mode")
++	}
++	if strings.ContainsAny(options.Token, "\r\n") {
++		return nil, errors.New("invalid MASQUE bearer token")
++	}
++	if _, err := options.requestURL(M.ParseSocksaddr("example.test:53")); err != nil {
++		return nil, err
++	}
++	tlsConfig = tlsConfig.Clone()
++	tlsConfig.SetNextProtos([]string{http3.NextProtoH3})
++	ctx, cancel := context.WithCancel(ctx)
++	return &Client{
++		ctx: ctx, cancel: cancel, dialer: dialer, tls: tlsConfig, options: options,
++		setupLock: semaphore.NewWeighted(1),
++	}, nil
++}
++
++func (c *Client) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	network = N.NetworkName(network)
++	if network != N.NetworkTCP && network != N.NetworkUDP {
++		return nil, N.ErrUnknownNetwork
++	}
++	if c.options.Mode == ConnectUDP {
++		if network != N.NetworkUDP {
++			return nil, errors.New("MASQUE CONNECT-UDP carries UDP only")
++		}
++		return c.openUDP(ctx, destination)
++	}
++	tunnel, err := c.getIPTunnel(ctx)
++	if err != nil {
++		return nil, err
++	}
++	if err := tunnel.checkDestination(network, destination); err != nil {
++		return nil, err
++	}
++	return tunnel.device.DialContext(ctx, network, destination)
++}
++
++func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	if c.options.Mode == ConnectUDP {
++		return c.openUDP(ctx, destination)
++	}
++	tunnel, err := c.getIPTunnel(ctx)
++	if err != nil {
++		return nil, err
++	}
++	if err := tunnel.checkDestination(N.NetworkUDP, destination); err != nil {
++		return nil, err
++	}
++	return tunnel.device.ListenPacket(ctx, destination)
++}
++
++func (c *Client) getCarrier(ctx context.Context) (*carrier, error) {
++	if c.carrier != nil && c.carrier.quic.Context().Err() == nil {
++		return c.carrier, nil
++	}
++	socket, err := c.dialer.DialContext(ctx, N.NetworkUDP, c.options.Server)
++	if err != nil {
++		return nil, fmt.Errorf("dial MASQUE server: %w", err)
++	}
++	quicConfig := &quic.Config{
++		EnableDatagrams: true,
++		KeepAlivePeriod: 25 * time.Second,
++	}
++	if c.options.Mode == ConnectIP {
++		quicConfig.InitialPacketSize = uint16(c.options.MTU + quicHeaderSpace)
++	}
++	conn, err := qtls.Dial(ctx, socket, c.tls, quicConfig)
++	if err != nil {
++		_ = socket.Close()
++		return nil, fmt.Errorf("MASQUE HTTP/3 handshake: %w", err)
++	}
++	go func() {
++		<-conn.Context().Done()
++		_ = socket.Close()
++	}()
++	t := &http3.Transport{EnableDatagrams: true, DisableCompression: true}
++	c.carrier = &carrier{socket: socket, quic: conn, http3: t.NewClientConn(conn)}
++	return c.carrier, nil
++}
++
++func (c *Client) setupContext(ctx context.Context) (context.Context, func()) {
++	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
++	stop := context.AfterFunc(c.ctx, cancel)
++	if c.ctx.Err() != nil {
++		cancel()
++	}
++	return ctx, func() { stop(); cancel() }
++}
++
++func (c *Client) openRequest(ctx context.Context, conn *carrier, destination M.Socksaddr) (*request, error) {
++	u, err := c.options.requestURL(destination)
++	if err != nil {
++		return nil, err
++	}
++	select {
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case <-conn.quic.Context().Done():
++		return nil, context.Cause(conn.quic.Context())
++	case <-conn.http3.ReceivedSettings():
++	}
++	settings := conn.http3.Settings()
++	if !settings.EnableExtendedConnect {
++		return nil, errors.New("MASQUE server did not enable HTTP/3 Extended CONNECT")
++	}
++	stream, err := conn.http3.OpenRequestStream(ctx)
++	if err != nil {
++		return nil, err
++	}
++	req := newRequest(conn, stream, settings.EnableDatagrams)
++	success := false
++	defer func() {
++		if !success {
++			req.closeWithError(net.ErrClosed)
++		}
++	}()
++	stop := context.AfterFunc(ctx, func() { req.closeWithError(ctx.Err()) })
++	headers := http.Header{http3.CapsuleProtocolHeader: []string{"?1"}}
++	if c.options.Token != "" {
++		headers.Set("Authorization", "Bearer "+c.options.Token)
++	}
++	if err := stream.SendRequestHeader(&http.Request{
++		Method: http.MethodConnect,
++		Proto:  c.options.Mode,
++		Host:   u.Host,
++		Header: headers,
++		URL:    u,
++	}); err != nil {
++		stop()
++		return nil, err
++	}
++	response, err := stream.ReadResponse()
++	stop()
++	if err != nil {
++		return nil, err
++	}
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	if response.StatusCode < 200 || response.StatusCode >= 300 {
++		return nil, fmt.Errorf("MASQUE server rejected CONNECT with HTTP status %d", response.StatusCode)
++	}
++	if response.Header.Get(http3.CapsuleProtocolHeader) != "?1" {
++		return nil, errors.New("MASQUE server did not enable the Capsule Protocol")
++	}
++	success = true
++	return req, nil
++}
++
++func (c *Client) Reset() {
++	_ = c.setupLock.Acquire(context.Background(), 1)
++	defer c.setupLock.Release(1)
++	if c.tunnel != nil {
++		c.tunnel.request.closeWithError(net.ErrClosed)
++		c.tunnel = nil
++	}
++	if c.carrier != nil {
++		_ = c.carrier.quic.CloseWithError(0, "")
++		_ = c.carrier.socket.Close()
++		c.carrier = nil
++	}
++}
++
++func (c *Client) Close() error {
++	c.cancel()
++	c.Reset()
++	return nil
++}
+diff --git a/transport/masque/client_test.go b/transport/masque/client_test.go
+new file mode 100644
+index 0000000..b7b60c7
+--- /dev/null
++++ b/transport/masque/client_test.go
+@@ -0,0 +1,314 @@
++//go:build with_quic && with_gvisor
++
++package masque
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/buffer"
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
++	"github.com/sagernet/gvisor/pkg/tcpip/header"
++	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
++	"github.com/sagernet/gvisor/pkg/tcpip/stack"
++	"github.com/sagernet/quic-go"
++	"github.com/sagernet/quic-go/http3"
++	"github.com/sagernet/quic-go/quicvarint"
++	boxTLS "github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	tun "github.com/sagernet/sing-tun"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++type testDialer struct{ net.Dialer }
++
++func (d testDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	return d.Dialer.DialContext(ctx, network, destination.String())
++}
++
++func (d testDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	return (&net.ListenConfig{}).ListenPacket(ctx, "udp", "127.0.0.1:0")
++}
++
++func fixture(t *testing.T, datagrams bool, handler http.HandlerFunc, options Options) *Client {
++	t.Helper()
++	tlsFixture := httptest.NewTLSServer(http.NotFoundHandler())
++	certificates := tlsFixture.TLS.Certificates
++	tlsFixture.Close()
++	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	srv := &http3.Server{
++		TLSConfig: &tls.Config{Certificates: certificates},
++		// An IP proxy that supports IPv6 must have room for a 1280-byte
++		// inner packet before QUIC path MTU discovery converges.
++		QUICConfig:      &quic.Config{EnableDatagrams: datagrams, InitialPacketSize: 1331},
++		EnableDatagrams: datagrams,
++		Handler:         handler,
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		_ = srv.Serve(socket)
++	}()
++	t.Cleanup(func() {
++		_ = srv.Close()
++		_ = socket.Close()
++		<-done
++	})
++	options.Server = M.SocksaddrFromNet(socket.LocalAddr())
++	tlsConfig, err := boxTLS.NewClient(context.Background(), log.NewNOPFactory().Logger(), options.Server.AddrString(), option.OutboundTLSOptions{
++		Enabled: true, Insecure: true,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	client, err := NewClient(context.Background(), testDialer{}, tlsConfig, options)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = client.Close() })
++	return client
++}
++
++func TestConnectIPCarriesTCPAndUDP(t *testing.T) {
++	for _, datagrams := range []bool{true, false} {
++		name := "QUIC datagrams"
++		if !datagrams {
++			name = "HTTP capsules"
++		}
++		t.Run(name, func(t *testing.T) { testConnectIP(t, datagrams) })
++	}
++}
++
++func testConnectIP(t *testing.T, datagrams bool) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	proxyIPv4 := netip.MustParseAddr("10.40.0.1")
++	proxyIPv6 := netip.MustParseAddr("fd40::1")
++	endpoint := channel.New(32, 1280, "")
++	ipStack, err := tun.NewGVisorStackWithOptions(endpoint, stack.NICOptions{}, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer endpoint.Close()
++	defer func() { ipStack.Close(); ipStack.Wait() }()
++	for _, address := range []netip.Addr{proxyIPv4, proxyIPv6} {
++		protocol := header.IPv4ProtocolNumber
++		if address.Is6() {
++			protocol = header.IPv6ProtocolNumber
++		}
++		if err := ipStack.AddProtocolAddress(tun.DefaultNIC, tcpip.ProtocolAddress{
++			Protocol:          protocol,
++			AddressWithPrefix: tcpip.AddressWithPrefix{Address: tun.AddressFromAddr(address), PrefixLen: address.BitLen()},
++		}, stack.AddressProperties{}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	v4Destination := tcpip.FullAddress{NIC: tun.DefaultNIC, Addr: tun.AddressFromAddr(proxyIPv4), Port: 4280}
++	listener, err := gonet.ListenTCP(ipStack, v4Destination, header.IPv4ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	v6Destination := tcpip.FullAddress{NIC: tun.DefaultNIC, Addr: tun.AddressFromAddr(proxyIPv6), Port: 4281}
++	udp, err := gonet.DialUDP(ipStack, &v6Destination, nil, header.IPv6ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer udp.Close()
++	go func() {
++		conn, err := listener.Accept()
++		if err == nil {
++			defer conn.Close()
++			_, _ = io.Copy(conn, conn)
++		}
++	}()
++	go func() {
++		b := make([]byte, 1500)
++		n, addr, err := udp.ReadFrom(b)
++		if err == nil {
++			_, _ = udp.WriteTo(b[:n], addr)
++		}
++	}()
++	client := fixture(t, datagrams, func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodConnect || r.Proto != "connect-ip" || r.URL.Path != "/.well-known/masque/ip/" ||
++			r.Header.Get("Capsule-Protocol") != "?1" || r.Header.Get("Authorization") != "Bearer local-test" {
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		w.Header().Set("Capsule-Protocol", "?1")
++		w.WriteHeader(http.StatusOK)
++		stream := w.(http3.HTTPStreamer).HTTPStream()
++		defer stream.Close()
++		parser := http3.NewCapsuleParser(stream)
++		typ, value, err := parser.Next()
++		if err != nil || typ != 2 {
++			t.Errorf("ADDRESS_REQUEST missing: type %d, err %v", typ, err)
++			return
++		}
++		request, err := io.ReadAll(value)
++		if err != nil || len(request) != 26 {
++			t.Errorf("invalid address request length %d, err %v", len(request), err)
++			return
++		}
++		routes := []byte{4, 10, 40, 0, 1, 10, 40, 0, 1, 0, 6}
++		routes = append(routes, proxyIPv6.AsSlice()...)
++		routes = append(routes, proxyIPv6.AsSlice()...)
++		routes = append(routes, 0)
++		if err := http3.WriteCapsule(quicvarint.NewWriter(stream), 3, routes); err != nil {
++			return
++		}
++		addresses := []byte{request[0], 4, 10, 40, 0, 2, 32, request[7], 6}
++		addresses = append(addresses, netip.MustParseAddr("fd40::2").AsSlice()...)
++		addresses = append(addresses, 128)
++		if err := http3.WriteCapsule(quicvarint.NewWriter(stream), 1, addresses); err != nil {
++			return
++		}
++		go func() {
++			for {
++				packet := endpoint.ReadContext(ctx)
++				if packet == nil {
++					return
++				}
++				data := make([]byte, 1, packet.Size()+1)
++				for _, part := range packet.AsSlices() {
++					data = append(data, part...)
++				}
++				packet.DecRef()
++				if datagrams {
++					if err := stream.SendDatagram(data); err != nil {
++						t.Logf("proxy could not send %d-byte HTTP datagram: %v", len(data), err)
++						return
++					}
++				} else if http3.WriteCapsule(quicvarint.NewWriter(stream), 0, data) != nil {
++					return
++				}
++			}
++		}()
++		for {
++			var (
++				data []byte
++				err  error
++			)
++			if datagrams {
++				data, err = stream.ReceiveDatagram(ctx)
++			} else {
++				typ, value, err = parser.Next()
++				if err == nil && typ == 0 {
++					data, err = io.ReadAll(value)
++				}
++			}
++			if err != nil {
++				return
++			}
++			if len(data) < 2 || data[0] != 0 {
++				t.Error("unexpected HTTP datagram context")
++				return
++			}
++			protocol := header.IPv4ProtocolNumber
++			if data[1]>>4 == 6 {
++				protocol = header.IPv6ProtocolNumber
++			}
++			packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(data[1:])})
++			endpoint.InjectInbound(protocol, packet)
++			packet.DecRef()
++		}
++	}, Options{Token: "local-test"})
++	stream, err := client.DialContext(ctx, "tcp", M.SocksaddrFrom(proxyIPv4, 4280))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer stream.Close()
++	testEcho(t, stream, bytes.Repeat([]byte{0x42}, 8192))
++	conn, err := client.DialContext(ctx, "udp", M.SocksaddrFrom(proxyIPv6, 4281))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	testEcho(t, conn, bytes.Repeat([]byte{0x63}, 1000))
++	_, err = client.ListenPacket(ctx, M.ParseSocksaddr("10.41.0.1:53"))
++	if err == nil || !strings.Contains(err.Error(), "did not advertise a route") {
++		t.Fatalf("unadvertised destination accepted: %v", err)
++	}
++}
++
++func TestConnectUDPCarriesDatagrams(t *testing.T) {
++	client := fixture(t, true, func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodConnect || r.Proto != "connect-udp" || r.URL.EscapedPath() != "/.well-known/masque/udp/2001%3Adb8%3A%3A1/53/" ||
++			r.Header.Get("Capsule-Protocol") != "?1" {
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		w.Header().Set("Capsule-Protocol", "?1")
++		w.WriteHeader(http.StatusOK)
++		stream := w.(http3.HTTPStreamer).HTTPStream()
++		defer stream.Close()
++		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++		defer cancel()
++		data, err := stream.ReceiveDatagram(ctx)
++		if err != nil {
++			return
++		}
++		if len(data) == 0 || data[0] != 0 {
++			t.Error("unexpected HTTP datagram context")
++			return
++		}
++		_ = stream.SendDatagram(data)
++		_, _ = io.Copy(io.Discard, stream)
++	}, Options{Mode: "connect-udp"})
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	conn, err := client.DialContext(ctx, "udp", M.SocksaddrFrom(netip.MustParseAddr("2001:db8::1"), 53))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	testEcho(t, conn, []byte("CONNECT-UDP payload"))
++	_, err = client.DialContext(ctx, "tcp", M.ParseSocksaddr("198.51.100.3:80"))
++	if err == nil || !strings.Contains(err.Error(), "carries UDP only") {
++		t.Fatalf("TCP accepted in CONNECT-UDP mode: %v", err)
++	}
++}
++
++func TestConnectIPReportsRejectedAuthentication(t *testing.T) {
++	client := fixture(t, true, func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusUnauthorized)
++	}, Options{Token: "never-log-this"})
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	_, err := client.DialContext(ctx, "tcp", M.ParseSocksaddr("198.51.100.3:80"))
++	if err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "never-log-this") {
++		t.Fatalf("unexpected authentication error: %v", err)
++	}
++}
++
++func testEcho(t *testing.T, conn net.Conn, payload []byte) {
++	t.Helper()
++	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if n, err := conn.Write(payload); err != nil || n != len(payload) {
++		t.Fatalf("write: %d of %d bytes: %v", n, len(payload), err)
++	}
++	response := make([]byte, len(payload))
++	if _, err := io.ReadFull(conn, response); err != nil {
++		t.Fatal(err)
++	}
++	if !bytes.Equal(response, payload) {
++		t.Fatal("incorrect echo")
++	}
++}
+diff --git a/transport/masque/ip.go b/transport/masque/ip.go
+new file mode 100644
+index 0000000..795e9f6
+--- /dev/null
++++ b/transport/masque/ip.go
+@@ -0,0 +1,325 @@
++//go:build with_quic && with_gvisor
++
++package masque
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"slices"
++	"sync"
++	"sync/atomic"
++
++	"github.com/sagernet/quic-go"
++	"github.com/sagernet/quic-go/http3"
++	"github.com/sagernet/quic-go/quicvarint"
++	"github.com/sagernet/sing-box/common/raahnetstack"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++const (
++	maxAddressEntries = 256
++	maxRouteEntries   = 8192
++)
++
++type ipTunnel struct {
++	request   *request
++	device    *raahnetstack.Device
++	static    bool
++	ready     chan struct{}
++	readyOnce sync.Once
++	routes    atomic.Pointer[[]ipRange]
++}
++
++type ipRange struct {
++	start    netip.Addr
++	end      netip.Addr
++	protocol uint8
++}
++
++func (c *Client) getIPTunnel(ctx context.Context) (*ipTunnel, error) {
++	ctx, done := c.setupContext(ctx)
++	defer done()
++	if err := c.setupLock.Acquire(ctx, 1); err != nil {
++		return nil, err
++	}
++	defer c.setupLock.Release(1)
++	if c.tunnel != nil && c.tunnel.request.ctx.Err() == nil {
++		return c.tunnel, nil
++	}
++	conn, err := c.getCarrier(ctx)
++	if err != nil {
++		return nil, err
++	}
++	req, err := c.openRequest(ctx, conn, M.Socksaddr{})
++	if err != nil {
++		return nil, err
++	}
++	device, err := raahnetstack.New(c.options.MTU, c.options.LocalAddress)
++	if err != nil {
++		req.closeWithError(err)
++		return nil, err
++	}
++	tunnel := &ipTunnel{
++		request: req, device: device,
++		static: len(c.options.LocalAddress) != 0,
++		ready:  make(chan struct{}),
++	}
++	go func() {
++		<-req.ctx.Done()
++		_ = device.Close()
++	}()
++	req.run(tunnel.control)
++	if !tunnel.static {
++		if err := tunnel.waitForAddresses(ctx); err != nil {
++			req.closeWithError(err)
++			return nil, err
++		}
++	}
++	go func() { req.closeWithError(tunnel.sendPackets()) }()
++	go func() { req.closeWithError(tunnel.receivePackets()) }()
++	c.tunnel = tunnel
++	return tunnel, nil
++}
++
++func (t *ipTunnel) waitForAddresses(ctx context.Context) error {
++	// Request a host address from each IP family. The proxy can refuse either one.
++	payload := []byte{1, 4, 0, 0, 0, 0, 32, 2, 6}
++	payload = append(payload, make([]byte, 16)...)
++	payload = append(payload, 128)
++	stop := context.AfterFunc(ctx, func() { t.request.closeWithError(ctx.Err()) })
++	defer stop()
++	if err := t.request.writeCapsule(capsuleAddrRequest, payload); err != nil {
++		return fmt.Errorf("send MASQUE address request: %w", err)
++	}
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-t.request.ctx.Done():
++		return context.Cause(t.request.ctx)
++	case <-t.ready:
++		return nil
++	}
++}
++
++func (t *ipTunnel) control(typ http3.CapsuleType, data http3.CapsuleReader) error {
++	switch typ {
++	case capsuleAddrAssign:
++		var addresses []netip.Prefix
++		seen := make(map[netip.Prefix]bool)
++		err := readAddresses(data, func(_ uint64, prefix netip.Prefix) error {
++			if !prefix.Addr().IsUnspecified() && !seen[prefix] {
++				seen[prefix] = true
++				addresses = append(addresses, prefix)
++			}
++			return nil
++		})
++		if err != nil {
++			return fmt.Errorf("invalid MASQUE address assignment: %w", err)
++		}
++		if t.static {
++			return nil
++		}
++		if err := t.device.UpdateAddresses(addresses); err != nil {
++			return err
++		}
++		if len(addresses) > 0 {
++			t.readyOnce.Do(func() { close(t.ready) })
++		}
++		return nil
++	case capsuleAddrRequest:
++		if data.Remaining() == 0 {
++			return errors.New("empty MASQUE address request")
++		}
++		var response []byte
++		err := readAddresses(data, func(id uint64, prefix netip.Prefix) error {
++			if id == 0 {
++				return errors.New("zero MASQUE address request ID")
++			}
++			response = quicvarint.Append(response, id)
++			if prefix.Addr().Is4() {
++				response = append(response, 4, 0, 0, 0, 0, 32)
++			} else {
++				response = append(response, 6)
++				response = append(response, make([]byte, 16)...)
++				response = append(response, 128)
++			}
++			return nil
++		})
++		if err != nil {
++			return err
++		}
++		return t.request.writeCapsule(capsuleAddrAssign, response)
++	case capsuleRoutes:
++		routes, err := readRoutes(data)
++		if err != nil {
++			return fmt.Errorf("invalid MASQUE route advertisement: %w", err)
++		}
++		t.routes.Store(&routes)
++		return nil
++	default:
++		return data.Discard()
++	}
++}
++
++func readAddresses(data http3.CapsuleReader, use func(uint64, netip.Prefix) error) error {
++	for range maxAddressEntries {
++		if data.Remaining() == 0 {
++			return nil
++		}
++		id, err := quicvarint.Read(data)
++		if err != nil {
++			return err
++		}
++		version, err := data.ReadByte()
++		if err != nil {
++			return err
++		}
++		address, err := readAddress(data, version)
++		if err != nil {
++			return err
++		}
++		length, err := data.ReadByte()
++		if err != nil {
++			return err
++		}
++		prefix := netip.PrefixFrom(address, int(length))
++		if !prefix.IsValid() || prefix != prefix.Masked() {
++			return errors.New("invalid address prefix")
++		}
++		if err := use(id, prefix); err != nil {
++			return err
++		}
++	}
++	if data.Remaining() != 0 {
++		return errors.New("too many addresses in a MASQUE capsule")
++	}
++	return nil
++}
++
++func readAddress(data io.Reader, version byte) (netip.Addr, error) {
++	switch version {
++	case 4:
++		var address [4]byte
++		_, err := io.ReadFull(data, address[:])
++		return netip.AddrFrom4(address), err
++	case 6:
++		var address [16]byte
++		_, err := io.ReadFull(data, address[:])
++		return netip.AddrFrom16(address), err
++	default:
++		return netip.Addr{}, errors.New("invalid IP version")
++	}
++}
++
++func readRoutes(data http3.CapsuleReader) ([]ipRange, error) {
++	var routes []ipRange
++	for data.Remaining() > 0 {
++		if len(routes) == maxRouteEntries {
++			return nil, errors.New("too many MASQUE routes")
++		}
++		version, err := data.ReadByte()
++		if err != nil {
++			return nil, err
++		}
++		start, err := readAddress(data, version)
++		if err != nil {
++			return nil, err
++		}
++		end, err := readAddress(data, version)
++		if err != nil {
++			return nil, err
++		}
++		protocol, err := data.ReadByte()
++		if err != nil {
++			return nil, err
++		}
++		if start.Compare(end) > 0 || start.Is4In6() || end.Is4In6() {
++			return nil, errors.New("invalid IP range")
++		}
++		if len(routes) > 0 {
++			last := routes[len(routes)-1]
++			if last.start.BitLen() > start.BitLen() ||
++				last.start.BitLen() == start.BitLen() && (last.protocol > protocol ||
++					last.protocol == protocol && last.end.Compare(start) >= 0) {
++				return nil, errors.New("unordered IP ranges")
++			}
++		}
++		routes = append(routes, ipRange{start: start, end: end, protocol: protocol})
++	}
++	return routes, nil
++}
++
++func (t *ipTunnel) checkDestination(network string, destination M.Socksaddr) error {
++	if !destination.IsIP() {
++		return errors.New("MASQUE CONNECT-IP requires a resolved IP destination")
++	}
++	protocol := uint8(17)
++	if network == N.NetworkTCP {
++		protocol = 6
++	}
++	if !t.canRoute(destination.Addr, protocol) {
++		return errors.New("MASQUE server did not advertise a route to the destination")
++	}
++	return nil
++}
++
++func (t *ipTunnel) canRoute(address netip.Addr, protocol uint8) bool {
++	routes := t.routes.Load()
++	if routes == nil {
++		return true
++	}
++	return slices.ContainsFunc(*routes, func(route ipRange) bool {
++		return route.start.BitLen() == address.BitLen() &&
++			(route.protocol == 0 || route.protocol == protocol || protocol == 1 || protocol == 58) &&
++			route.start.Compare(address) <= 0 && route.end.Compare(address) >= 0
++	})
++}
++
++func (t *ipTunnel) sendPackets() error {
++	for {
++		packet, err := t.device.ReadIP(t.request.ctx)
++		if err != nil {
++			return err
++		}
++		switch packet[0] >> 4 {
++		case 4:
++			if !t.canRoute(netip.AddrFrom4([4]byte(packet[16:20])), packet[9]) {
++				continue
++			}
++		case 6:
++			if !t.canRoute(netip.AddrFrom16([16]byte(packet[24:40])), packet[6]) {
++				continue
++			}
++		}
++		if err := t.request.send(packet); err != nil {
++			var tooLarge *quic.DatagramTooLargeError
++			if !errors.As(err, &tooLarge) {
++				return err
++			}
++			// Reserve the maximum quarter-stream identifier and the zero Context ID.
++			mtu := tooLarge.MaxDatagramPayloadSize - 9
++			if mtu < defaultMTU {
++				return errors.New("MASQUE path MTU is below 1280 bytes")
++			}
++			t.device.SetMTU(uint32(mtu))
++		}
++	}
++}
++
++func (t *ipTunnel) receivePackets() error {
++	for {
++		select {
++		case <-t.request.ctx.Done():
++			return context.Cause(t.request.ctx)
++		case packet := <-t.request.packets:
++			if err := t.device.WriteIP(packet); errors.Is(err, net.ErrClosed) {
++				return err
++			}
++		}
++	}
++}
+diff --git a/transport/masque/request.go b/transport/masque/request.go
+new file mode 100644
+index 0000000..d35dca9
+--- /dev/null
++++ b/transport/masque/request.go
+@@ -0,0 +1,129 @@
++//go:build with_quic && with_gvisor
++
++package masque
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"sync"
++
++	"github.com/sagernet/quic-go"
++	"github.com/sagernet/quic-go/http3"
++	"github.com/sagernet/quic-go/quicvarint"
++)
++
++const (
++	capsuleDatagram    http3.CapsuleType = 0
++	capsuleAddrAssign  http3.CapsuleType = 1
++	capsuleAddrRequest http3.CapsuleType = 2
++	capsuleRoutes      http3.CapsuleType = 3
++	maxPacketSize                        = 65535
++)
++
++type request struct {
++	ctx       context.Context
++	cancel    context.CancelCauseFunc
++	stream    *http3.RequestStream
++	datagrams bool
++	packets   chan []byte
++	writeMu   sync.Mutex
++	closeOnce sync.Once
++}
++
++func newRequest(conn *carrier, stream *http3.RequestStream, datagrams bool) *request {
++	ctx, cancel := context.WithCancelCause(conn.quic.Context())
++	return &request{
++		ctx: ctx, cancel: cancel, stream: stream, datagrams: datagrams,
++		packets: make(chan []byte, 128),
++	}
++}
++
++func (r *request) run(control func(http3.CapsuleType, http3.CapsuleReader) error) {
++	go func() { r.closeWithError(r.readCapsules(control)) }()
++	if r.datagrams {
++		go func() { r.closeWithError(r.readDatagrams()) }()
++	}
++}
++
++func (r *request) readCapsules(control func(http3.CapsuleType, http3.CapsuleReader) error) error {
++	parser := http3.NewCapsuleParser(r.stream)
++	for {
++		typ, data, err := parser.Next()
++		if err != nil {
++			return err
++		}
++		if typ == capsuleDatagram {
++			if data.Remaining() > maxPacketSize+8 {
++				return errors.New("oversized MASQUE DATAGRAM capsule")
++			}
++			packet, err := io.ReadAll(data)
++			if err != nil {
++				return err
++			}
++			r.deliver(packet)
++		} else if control != nil {
++			if err := control(typ, data); err != nil {
++				return err
++			}
++		} else if err := data.Discard(); err != nil {
++			return err
++		}
++	}
++}
++
++func (r *request) readDatagrams() error {
++	for {
++		packet, err := r.stream.ReceiveDatagram(r.ctx)
++		if err != nil {
++			return err
++		}
++		r.deliver(packet)
++	}
++}
++
++func (r *request) deliver(datagram []byte) {
++	id, n, err := quicvarint.Parse(datagram)
++	if err != nil || id != 0 || len(datagram)-n > maxPacketSize {
++		return
++	}
++	select {
++	case r.packets <- datagram[n:]:
++	case <-r.ctx.Done():
++	default:
++		// QUIC datagrams can be dropped under backpressure.
++	}
++}
++
++func (r *request) send(packet []byte) error {
++	if r.ctx.Err() != nil {
++		return net.ErrClosed
++	}
++	if len(packet) > maxPacketSize {
++		return errors.New("oversized MASQUE datagram")
++	}
++	datagram := append(make([]byte, 1, len(packet)+1), packet...)
++	if r.datagrams {
++		return r.stream.SendDatagram(datagram)
++	}
++	return r.writeCapsule(capsuleDatagram, datagram)
++}
++
++func (r *request) writeCapsule(typ http3.CapsuleType, payload []byte) error {
++	data := quicvarint.Append(nil, uint64(typ))
++	data = quicvarint.Append(data, uint64(len(payload)))
++	data = append(data, payload...)
++	r.writeMu.Lock()
++	defer r.writeMu.Unlock()
++	_, err := r.stream.Write(data)
++	return err
++}
++
++func (r *request) closeWithError(err error) {
++	r.closeOnce.Do(func() {
++		r.cancel(err)
++		r.stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
++		r.stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeNoError))
++	})
++}
+diff --git a/transport/masque/udp.go b/transport/masque/udp.go
+new file mode 100644
+index 0000000..1af1875
+--- /dev/null
++++ b/transport/masque/udp.go
+@@ -0,0 +1,114 @@
++//go:build with_quic && with_gvisor
++
++package masque
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os"
++	"time"
++
++	M "github.com/sagernet/sing/common/metadata"
++	"github.com/sagernet/sing/common/pipe"
++)
++
++type udpConn struct {
++	*request
++	local         net.Addr
++	target        M.Socksaddr
++	readDeadline  pipe.Deadline
++	writeDeadline pipe.Deadline
++}
++
++var (
++	_ net.Conn       = (*udpConn)(nil)
++	_ net.PacketConn = (*udpConn)(nil)
++)
++
++func (c *Client) openUDP(ctx context.Context, destination M.Socksaddr) (*udpConn, error) {
++	if !destination.IsValid() || destination.Port == 0 || destination.Addr.Zone() != "" {
++		return nil, errors.New("invalid MASQUE CONNECT-UDP target")
++	}
++	ctx, done := c.setupContext(ctx)
++	defer done()
++	if err := c.setupLock.Acquire(ctx, 1); err != nil {
++		return nil, err
++	}
++	conn, err := c.getCarrier(ctx)
++	c.setupLock.Release(1)
++	if err != nil {
++		return nil, err
++	}
++	req, err := c.openRequest(ctx, conn, destination)
++	if err != nil {
++		return nil, err
++	}
++	req.run(nil)
++	return &udpConn{
++		request: req, target: destination, local: conn.quic.LocalAddr(),
++		readDeadline: pipe.MakeDeadline(), writeDeadline: pipe.MakeDeadline(),
++	}, nil
++}
++
++func (c *udpConn) Read(p []byte) (int, error) {
++	select {
++	case <-c.ctx.Done():
++		return 0, net.ErrClosed
++	case <-c.readDeadline.Wait():
++		return 0, os.ErrDeadlineExceeded
++	case data := <-c.packets:
++		return copy(p, data), nil
++	}
++}
++
++func (c *udpConn) Write(p []byte) (int, error) {
++	select {
++	case <-c.writeDeadline.Wait():
++		return 0, os.ErrDeadlineExceeded
++	default:
++	}
++	if err := c.send(p); err != nil {
++		return 0, err
++	}
++	return len(p), nil
++}
++
++func (c *udpConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	n, err := c.Read(p)
++	if err != nil {
++		return 0, nil, err
++	}
++	return n, c.target, nil
++}
++
++func (c *udpConn) WriteTo(p []byte, target net.Addr) (int, error) {
++	if M.SocksaddrFromNet(target) != c.target {
++		return 0, errors.New("MASQUE CONNECT-UDP stream is bound to its target")
++	}
++	return c.Write(p)
++}
++
++func (c *udpConn) LocalAddr() net.Addr  { return c.local }
++func (c *udpConn) RemoteAddr() net.Addr { return c.target }
++
++func (c *udpConn) Close() error {
++	c.closeWithError(net.ErrClosed)
++	_ = c.SetDeadline(time.Time{})
++	return nil
++}
++
++func (c *udpConn) SetReadDeadline(t time.Time) error {
++	c.readDeadline.Set(t)
++	return nil
++}
++
++func (c *udpConn) SetWriteDeadline(t time.Time) error {
++	c.writeDeadline.Set(t)
++	return c.stream.SetWriteDeadline(t)
++}
++
++func (c *udpConn) SetDeadline(t time.Time) error {
++	_ = c.SetReadDeadline(t)
++	return c.SetWriteDeadline(t)
++}
+diff --git a/transport/masque/uri.go b/transport/masque/uri.go
+new file mode 100644
+index 0000000..ab2ee59
+--- /dev/null
++++ b/transport/masque/uri.go
+@@ -0,0 +1,127 @@
++//go:build with_quic && with_gvisor
++
++package masque
++
++import (
++	"errors"
++	"net/url"
++	"strconv"
++	"strings"
++
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++func (o Options) requestURL(destination M.Socksaddr) (*url.URL, error) {
++	uri := o.URI
++	if uri == "" {
++		uri = "https://" + o.Server.String() + "/.well-known/masque/ip/"
++		if o.Mode == ConnectUDP {
++			uri = "https://" + o.Server.String() + "/.well-known/masque/udp/{target_host}/{target_port}/"
++		}
++	}
++	if o.Mode == ConnectUDP {
++		var err error
++		uri, err = expandUDPTemplate(uri, destination)
++		if err != nil {
++			return nil, err
++		}
++	}
++	u, err := url.Parse(uri)
++	if err != nil || strings.ContainsAny(uri, "{}") || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
++		return nil, errors.New("invalid MASQUE HTTPS URI")
++	}
++	if u.Path == "" {
++		u.Path = "/"
++	}
++	return u, nil
++}
++
++func expandUDPTemplate(uri string, destination M.Socksaddr) (string, error) {
++	const targetHost = "target_host"
++	const targetPort = "target_port"
++	for _, char := range uri {
++		if char < 0x21 || char > 0x7e {
++			return "", errors.New("MASQUE URI template must contain printable ASCII")
++		}
++	}
++	_, authorityPath, ok := strings.Cut(uri, "://")
++	if !ok {
++		return "", errors.New("MASQUE CONNECT-UDP URI must be absolute HTTPS")
++	}
++	authority, _, ok := strings.Cut(authorityPath, "/")
++	if !ok || strings.ContainsAny(authority, "{}?#") {
++		return "", errors.New("MASQUE CONNECT-UDP URI must have an authority and path")
++	}
++
++	// RFC 9298 uses the simple and form-style query operators from RFC 6570.
++	values := map[string]string{
++		targetHost: url.QueryEscape(destination.AddrString()),
++		targetPort: strconv.Itoa(int(destination.Port)),
++	}
++	found := make(map[string]bool, len(values))
++	var expanded strings.Builder
++	for {
++		literal, afterOpen, exists := strings.Cut(uri, "{")
++		expanded.WriteString(literal)
++		if !exists {
++			break
++		}
++		expression, remaining, closed := strings.Cut(afterOpen, "}")
++		if !closed || expression == "" {
++			return "", errors.New("malformed MASQUE URI template expression")
++		}
++		operator := byte(0)
++		separator := ","
++		if expression[0] == '?' || expression[0] == '&' {
++			operator = expression[0]
++			separator = "&"
++			expression = expression[1:]
++		}
++		var fields []string
++		for name := range strings.SplitSeq(expression, ",") {
++			if !validVariableName(name) {
++				return "", errors.New("unsupported MASQUE URI template expression")
++			}
++			value, defined := values[name]
++			if !defined {
++				continue
++			}
++			found[name] = true
++			if operator != 0 {
++				value = name + "=" + value
++			}
++			fields = append(fields, value)
++		}
++		if len(fields) != 0 {
++			if operator != 0 {
++				expanded.WriteByte(operator)
++			}
++			expanded.WriteString(strings.Join(fields, separator))
++		}
++		uri = remaining
++	}
++	if !found[targetHost] || !found[targetPort] {
++		return "", errors.New("MASQUE CONNECT-UDP URI must include target_host and target_port")
++	}
++	return expanded.String(), nil
++}
++
++func validVariableName(name string) bool {
++	if name == "" || name[0] == '.' || name[len(name)-1] == '.' || strings.Contains(name, "..") {
++		return false
++	}
++	for offset := 0; offset < len(name); offset++ {
++		char := name[offset]
++		if char >= 'A' && char <= 'Z' || char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '_' || char == '.' {
++			continue
++		}
++		if char != '%' || offset+3 > len(name) {
++			return false
++		}
++		if _, err := strconv.ParseUint(name[offset+1:offset+3], 16, 8); err != nil {
++			return false
++		}
++		offset += 2
++	}
++	return true
++}
+diff --git a/transport/masque/uri_test.go b/transport/masque/uri_test.go
+new file mode 100644
+index 0000000..d9f0739
+--- /dev/null
++++ b/transport/masque/uri_test.go
+@@ -0,0 +1,38 @@
++//go:build with_quic && with_gvisor
++
++package masque
++
++import (
++	"testing"
++
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++func TestConnectUDPURITemplates(t *testing.T) {
++	target := M.ParseSocksaddr("[2001:db8::1]:53")
++	for _, test := range []struct{ template, want string }{
++		{"https://proxy.test/m/{target_host}/{target_port}", "https://proxy.test/m/2001%3Adb8%3A%3A1/53"},
++		{"https://proxy.test/m?h={target_host}&p={target_port}", "https://proxy.test/m?h=2001%3Adb8%3A%3A1&p=53"},
++		{"https://proxy.test/m{?target_host,target_port}", "https://proxy.test/m?target_host=2001%3Adb8%3A%3A1&target_port=53"},
++		{"https://proxy.test/m?fixed=value{&target_host,target_port}", "https://proxy.test/m?fixed=value&target_host=2001%3Adb8%3A%3A1&target_port=53"},
++		{"https://proxy.test/m/{target_host,target_port}", "https://proxy.test/m/2001%3Adb8%3A%3A1,53"},
++	} {
++		t.Run(test.template, func(t *testing.T) {
++			u, err := (Options{Mode: ConnectUDP, URI: test.template}).requestURL(target)
++			if err != nil || u.String() != test.want {
++				t.Fatalf("expanded URL %v, error %v", u, err)
++			}
++		})
++	}
++	for _, template := range []string{
++		"https://{target_host}/m/{target_port}",
++		"https://proxy.test/m/{+target_host}/{target_port}",
++		"https://proxy.test/m/{target_host:6}/{target_port}",
++		"https://proxy.test/m/{target_host}/{target_port*}",
++		"https://proxy.test/m/{target_host}/53",
++	} {
++		if _, err := (Options{Mode: ConnectUDP, URI: template}).requestURL(target); err == nil {
++			t.Errorf("accepted invalid URI template %q", template)
++		}
++	}
++}

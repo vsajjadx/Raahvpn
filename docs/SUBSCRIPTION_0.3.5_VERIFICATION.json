@@ -1,0 +1,14 @@
+{
+  "version": "0.3.5",
+  "bug": "JavaScript 32-bit shift produced a zero bound for subscription ID generation",
+  "oldCompiledUiReproducedRangeError": true,
+  "compiledUiImportPassed": true,
+  "fixtureProfiles": 2,
+  "vaultSurvivedReload": true,
+  "javascriptErrors": [],
+  "flutterTestsPassed": 88,
+  "analyzer": "clean",
+  "nativeWindowsExecuted": false,
+  "vpnTunnelTested": false,
+  "browserTest": "scripts/test_windows_subscription.cjs"
+}

@@ -1,0 +1,17 @@
+Raah VPN 0.3.12
+
+Android provides a Raah VPN toggle in Quick Settings. Connect once from the app
+for Android VPN consent and to save the current profile. Add the tile using
+Quick Settings Edit, then tap it to connect or disconnect. The tile uses the
+last tunnel configuration and app routing settings, stored separately from
+Android always-on restore in encrypted app storage. Profile or routing changes
+require a new in-app connection before the tile can reconnect.
+
+Windows optional persistent protection no longer makes ordinary tunnel
+transitions depend on WFP when Raah has no known active protection policy.
+An enabled or incomplete Raah policy still uses the same transactional refresh.
+Connection diagnostics are displayed above the server picker so they appear in
+the compact window. The VPN engine and routing settings are preserved.
+
+The Windows protection and layout scenarios are covered by local regression
+tests. Testing an actual Windows connection requires a Windows device.

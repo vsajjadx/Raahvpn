@@ -1,0 +1,19 @@
+Raah VPN 0.3.7 - Fix engine startup
+
+The generated bootstrap TLS DNS server used detour=raah-direct. With the
+bundled sing-box 1.14.4, schema checking accepted this but service startup
+exited with code 1 and the fatal error:
+  start dns/tls[raah-bootstrap]: detour to an empty direct outbound makes no sense
+
+Remove this redundant DNS detour. DNS transports dial directly when it is
+omitted. The encrypted bootstrap resolver, proxy DNS detour, application
+routing rules and TUN/firewall settings retain their intended behavior.
+Existing saved profiles use the corrected generated configuration on connect;
+reimporting subscriptions is not required.
+
+Regression: test/core_startup_test.dart reproduces the old failure for both
+platform configurations, starts the pinned real Linux engine, and verifies its
+authenticated control API and that the process remains alive after startup.
+The test removes only the TUN inbound to avoid altering the test machine's
+network routes. It does not verify native Windows/Android TUN or remote VPN
+connectivity. Set RAAH_SING_BOX_CHECK to enable this integration test.

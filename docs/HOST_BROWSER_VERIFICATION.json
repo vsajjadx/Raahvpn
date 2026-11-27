@@ -1,0 +1,22 @@
+{
+  "hostFlag": true,
+  "secureRoundtrip": true,
+  "testBackendRefusesVpn": true,
+  "testOnly": true,
+  "actualWindowsExecution": false,
+  "actualVpnActivated": false,
+  "actualWfpActivated": false,
+  "secureVaultRestored": true,
+  "settingsRestored": true,
+  "javascriptErrors": [],
+  "failedRequests": [],
+  "htmlDirectionRegression": {
+    "fixedInSourceAndPackagedHtml": true,
+    "beforeFixButtonX": -100.65625,
+    "afterFixButtonX": 34,
+    "normalButtonClickOpenedDialog": true
+  },
+  "normalUiProfileImportWithKeyboardVerified": true,
+  "nativeVaultAndSelectionWritesObserved": true,
+  "settingsRoundtripScope": "Native API read/write and controller reload verified; settings UI is covered by Flutter widget tests."
+}

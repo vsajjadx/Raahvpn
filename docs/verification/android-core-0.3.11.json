@@ -1,0 +1,11 @@
+{
+  "core": "sing-box 1.14.4",
+  "upstreamCommit": "c005f35300ce76427dc285481ec5695f5b179cd2",
+  "patch": "patches/sing-box-1.14.4-clash-delay-context.patch",
+  "patchSha256": "326453d84dbd3afd1083444b2881359252f69cd830198b58ba7b89f5d0630fe7",
+  "aarSha256": "b948ae091116bc90c2c30247122205b2bc3af93ff17641a81fd32aef0d1c8caf",
+  "aarSize": 28615337,
+  "nativeLibraries": [
+    "jni/arm64-v8a/libbox.so"
+  ]
+}

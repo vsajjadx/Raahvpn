@@ -1,0 +1,630 @@
+diff --git a/experimental/libbox/setup.go b/experimental/libbox/setup.go
+index 07f1673..59e096b 100644
+--- a/experimental/libbox/setup.go
++++ b/experimental/libbox/setup.go
+@@ -15,6 +15,7 @@ import (
+ 	"github.com/sagernet/sing-box/dns"
+ 	"github.com/sagernet/sing-box/experimental/locale"
+ 	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/protocol/tor"
+ 	"github.com/sagernet/sing-box/service/oomkiller"
+ 	"github.com/sagernet/sing/common/byteformats"
+ 	E "github.com/sagernet/sing/common/exceptions"
+@@ -112,6 +113,11 @@ func ReloadSetupOptions(options *SetupOptions) {
+ 	}
+ }
+ 
++// SetBundledTorPath sets the installer-provided native executable path.
++func SetBundledTorPath(path string) {
++	tor.SetBundledExecutablePath(path)
++}
++
+ func Setup(options *SetupOptions) error {
+ 	applySetupOptions(options)
+ 	os.MkdirAll(sWorkingPath, 0o777)
+diff --git a/protocol/tor/bundled.go b/protocol/tor/bundled.go
+new file mode 100644
+index 0000000..6723673
+--- /dev/null
++++ b/protocol/tor/bundled.go
+@@ -0,0 +1,63 @@
++package tor
++
++import (
++	"context"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"sync/atomic"
++
++	E "github.com/sagernet/sing/common/exceptions"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++var installedTorPath atomic.Pointer[string]
++
++// SetBundledExecutablePath is called by the Android host with its native library path.
++func SetBundledExecutablePath(path string) {
++	installedTorPath.Store(&path)
++}
++
++func bundledExecutable() (string, error) {
++	path := ""
++	if runtime.GOOS == "windows" {
++		executable, err := os.Executable()
++		if err != nil {
++			return "", E.New("could not locate the Raah core")
++		}
++		path = filepath.Join(filepath.Dir(executable), "tor", "tor.exe")
++	} else if installed := installedTorPath.Load(); installed != nil {
++		path = *installed
++	}
++	if !filepath.IsAbs(path) {
++		return "", E.New("bundled Tor executable missing")
++	}
++	info, err := os.Stat(path)
++	if err != nil || !info.Mode().IsRegular() {
++		return "", E.New("bundled Tor executable missing")
++	}
++	return path, nil
++}
++
++func torCommand(path string) func(context.Context, ...string) (*exec.Cmd, error) {
++	return func(ctx context.Context, args ...string) (*exec.Cmd, error) {
++		cmd := exec.CommandContext(ctx, path, args...)
++		configureTorProcess(cmd)
++		return cmd, nil
++	}
++}
++
++type localSocksDialer struct {
++	network string
++	address string
++}
++
++func (d localSocksDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	return (&net.Dialer{}).DialContext(ctx, d.network, d.address)
++}
++
++func (d localSocksDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	return nil, os.ErrInvalid
++}
+diff --git a/protocol/tor/outbound.go b/protocol/tor/outbound.go
+index 00156e2..e841fd0 100644
+--- a/protocol/tor/outbound.go
++++ b/protocol/tor/outbound.go
+@@ -4,8 +4,7 @@ import (
+ 	"context"
+ 	"net"
+ 	"os"
+-	"path/filepath"
+-	"strings"
++	"strconv"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/outbound"
+@@ -14,16 +13,14 @@ import (
+ 	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+-	"github.com/sagernet/sing/common"
+ 	E "github.com/sagernet/sing/common/exceptions"
+-	F "github.com/sagernet/sing/common/format"
+-	"github.com/sagernet/sing/common/logger"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+ 	"github.com/sagernet/sing/protocol/socks"
+ 	"github.com/sagernet/sing/service/filemanager"
+ 
+ 	"github.com/cretz/bine/control"
++	"github.com/cretz/bine/process"
+ 	"github.com/cretz/bine/tor"
+ )
+ 
+@@ -34,200 +31,103 @@ func RegisterOutbound(registry *outbound.Registry) {
+ type Outbound struct {
+ 	outbound.Adapter
+ 	ctx         context.Context
+-	logger      logger.ContextLogger
++	logger      log.ContextLogger
+ 	dialer      N.Dialer
+-	proxy       *proxybridge.Bridge
+-	startConf   *tor.StartConf
+-	options     map[string]string
+-	events      chan control.Event
++	binary      string
+ 	socksClient *socks.Client
+ }
+ 
+ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TorOutboundOptions) (adapter.Outbound, error) {
+-	err := adapter.CheckSecurityFeature(ctx, "Tor outbound")
+-	if err != nil {
+-		return nil, err
++	if options.ExecutablePath != "" || options.DataDirectory != "" || len(options.ExtraArgs) != 0 || len(options.Options) != 0 {
++		return nil, E.New("Tor launch settings are managed by Raah")
+ 	}
+-	var startConf tor.StartConf
+-	startConf.DataDir = os.ExpandEnv(options.DataDirectory)
+-	if startConf.DataDir != "" {
+-		startConf.DataDir = filemanager.BasePath(ctx, startConf.DataDir)
+-	}
+-	startConf.TempDataDirBase = filemanager.TempPath(ctx)
+-	if startConf.DataDir != "" {
+-		dataDirAbs, _ := filepath.Abs(startConf.DataDir)
+-		geoIPPath := filepath.Join(dataDirAbs, "geoip")
+-		geoIPInfo, err := filemanager.Stat(ctx, geoIPPath)
+-		if err == nil && !geoIPInfo.IsDir() && !common.Contains(options.ExtraArgs, "--GeoIPFile") {
+-			options.ExtraArgs = append(options.ExtraArgs, "--GeoIPFile", geoIPPath)
+-		}
+-		geoIP6Path := filepath.Join(dataDirAbs, "geoip6")
+-		geoIP6Info, err := filemanager.Stat(ctx, geoIP6Path)
+-		if err == nil && !geoIP6Info.IsDir() && !common.Contains(options.ExtraArgs, "--GeoIPv6File") {
+-			options.ExtraArgs = append(options.ExtraArgs, "--GeoIPv6File", geoIP6Path)
+-		}
+-		torrcFile := filepath.Join(startConf.DataDir, "torrc")
+-		torrcInfo, err := filemanager.Stat(ctx, torrcFile)
+-		if err != nil && !os.IsNotExist(err) {
+-			return nil, err
+-		} else if err == nil && torrcInfo.IsDir() {
+-			return nil, E.New("Tor configuration path is a directory: ", torrcFile)
+-		}
+-		startConf.TorrcFile = torrcFile
++	if err := adapter.CheckSecurityFeature(ctx, "Tor outbound"); err != nil {
++		return nil, err
+ 	}
+-	startConf.ExtraArgs = options.ExtraArgs
+-	if options.ExecutablePath != "" {
+-		startConf.ExePath = options.ExecutablePath
+-		startConf.ProcessCreator = nil
+-		startConf.UseEmbeddedControlConn = false
++	binary, err := bundledExecutable()
++	if err != nil {
++		return nil, err
+ 	}
+ 	outboundDialer, err := dialer.New(ctx, options.DialerOptions, false)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	return &Outbound{
+-		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeTor, tag, []string{N.NetworkTCP}, options.DialerOptions),
+-		ctx:       ctx,
+-		logger:    logger,
+-		dialer:    outboundDialer,
+-		startConf: &startConf,
+-		options:   options.Options,
++		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeTor, tag, []string{N.NetworkTCP}, options.DialerOptions),
++		ctx:     ctx,
++		logger:  logger,
++		dialer:  outboundDialer,
++		binary:  binary,
+ 	}, nil
+ }
+ 
+ func (t *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+-	switch stage {
+-	case adapter.StartStateInitialize:
+-		if t.startConf.DataDir == "" {
+-			return nil
+-		}
+-		err := filemanager.MkdirAll(t.ctx, t.startConf.DataDir, 0o755)
+-		if err != nil {
+-			return err
+-		}
+-		torrcInfo, err := filemanager.Stat(t.ctx, t.startConf.TorrcFile)
+-		if os.IsNotExist(err) {
+-			err = filemanager.WriteFile(t.ctx, t.startConf.TorrcFile, []byte(""), 0o600)
+-			if err != nil {
+-				return err
+-			}
+-		} else if err != nil {
+-			return err
+-		} else if torrcInfo.IsDir() {
+-			return E.New("Tor configuration path is a directory: ", t.startConf.TorrcFile)
+-		}
+-	case adapter.StartStateStart:
+-		proxy, err := proxybridge.New(t.ctx, t.logger, "proxy", t.dialer)
+-		if err != nil {
+-			return err
+-		}
+-		t.proxy = proxy
+-		err = proxy.Start()
+-		if err != nil {
+-			return err
+-		}
+-		scope.Add(proxy.Close)
+-		return t.start(scope)
+-	}
+-	return nil
+-}
+-
+-var torLogEvents = []control.EventCode{
+-	control.EventCodeLogDebug,
+-	control.EventCodeLogErr,
+-	control.EventCodeLogInfo,
+-	control.EventCodeLogNotice,
+-	control.EventCodeLogWarn,
+-}
+-
+-func (t *Outbound) start(scope *adapter.Scope) error {
+-	t.events = make(chan control.Event, 8)
+-	scope.Add(func() error {
+-		close(t.events)
++	if stage != adapter.StartStateStart {
+ 		return nil
+-	})
+-	torInstance, err := tor.Start(t.ctx, t.startConf)
+-	if err != nil {
+-		return E.New(strings.ToLower(err.Error()))
+ 	}
+-	scope.Add(torInstance.Close)
+-	err = torInstance.Control.AddEventListener(t.events, torLogEvents...)
++	proxy, err := proxybridge.New(t.ctx, t.logger, "tor upstream", t.dialer)
+ 	if err != nil {
+ 		return err
+ 	}
+-	go t.recvLoop()
+-	proxyPort := "127.0.0.1:" + F.ToString(t.proxy.Port())
+-	proxyUsername := t.proxy.Username()
+-	proxyPassword := t.proxy.Password()
+-	t.logger.Trace("created upstream proxy at ", proxyPort)
+-	t.logger.Trace("upstream proxy username ", proxyUsername)
+-	t.logger.Trace("upstream proxy password ", proxyPassword)
+-	confOptions := []*control.KeyVal{
+-		control.NewKeyVal("Socks5Proxy", proxyPort),
+-		control.NewKeyVal("Socks5ProxyUsername", proxyUsername),
+-		control.NewKeyVal("Socks5ProxyPassword", proxyPassword),
+-	}
+-	err = torInstance.Control.ResetConf(confOptions...)
+-	if err != nil {
++	if err = proxy.Start(); err != nil {
+ 		return err
+ 	}
+-	if len(t.options) > 0 {
+-		for key, value := range t.options {
+-			switch key {
+-			case "Socks5Proxy",
+-				"Socks5ProxyUsername",
+-				"Socks5ProxyPassword":
+-				continue
+-			}
+-			err = torInstance.Control.SetConf(control.NewKeyVal(key, value))
+-			if err != nil {
+-				return E.Cause(err, "set ", key, "=", value)
+-			}
+-		}
+-	}
+-	err = torInstance.EnableNetwork(t.ctx, true)
++	scope.Add(proxy.Close)
++
++	dataDir, err := os.MkdirTemp(filemanager.TempPath(t.ctx), "raah-tor-")
+ 	if err != nil {
+ 		return err
+ 	}
+-	info, err := torInstance.Control.GetInfo("net/listeners/socks")
++	scope.Add(func() error { return os.RemoveAll(dataDir) })
++	listen, localDialer, err := privateSocks(scope, t.binary, dataDir)
+ 	if err != nil {
+ 		return err
+ 	}
+-	if len(info) != 1 || info[0].Key != "net/listeners/socks" {
+-		return E.New("get socks proxy address")
++	conf := &tor.StartConf{
++		DataDir:         dataDir,
++		NoAutoSocksPort: true,
++		ProcessCreator:  process.CmdCreatorFunc(torCommand(t.binary)),
++		ExtraArgs: []string{
++			"--SocksPort", listen,
++			"--ClientOnly", "1",
++			"--SafeLogging", "1",
++			"--__OwningControllerProcess", strconv.Itoa(os.Getpid()),
++		},
+ 	}
+-	t.logger.Trace("obtained tor socks5 address ", info[0].Val)
+-	// TODO: set password for tor socks5 server if supported
+-	t.socksClient = socks.NewClient(N.SystemDialer, M.ParseSocksaddr(info[0].Val), socks.Version5, "", "")
+-	return nil
+-}
+ 
+-func (t *Outbound) recvLoop() {
+-	for rawEvent := range t.events {
+-		switch event := rawEvent.(type) {
+-		case *control.LogEvent:
+-			event.Raw = strings.ToLower(event.Raw)
+-			switch event.Severity {
+-			case control.EventCodeLogDebug, control.EventCodeLogInfo:
+-				t.logger.Trace(event.Raw)
+-			case control.EventCodeLogNotice:
+-				if strings.Contains(event.Raw, "disablenetwork") || strings.Contains(event.Raw, "socks listener") {
+-					t.logger.Trace(event.Raw)
+-					continue
+-				}
+-				t.logger.Info(event.Raw)
+-			case control.EventCodeLogWarn:
+-				t.logger.Warn(event.Raw)
+-			case control.EventCodeLogErr:
+-				t.logger.Error(event.Raw)
+-			}
+-		}
++	processCtx, cancelProcess := context.WithCancel(context.WithoutCancel(scope.Context()))
++	instance, err := tor.Start(processCtx, conf)
++	if err != nil {
++		cancelProcess()
++		return E.Cause(err, "start bundled Tor")
++	}
++	scope.Add(func() error {
++		defer cancelProcess()
++		return instance.Close()
++	})
++	// Network access stays disabled until the protected relay proxy is set.
++	if err = instance.Control.SetConf(control.KeyVals(
++		"Socks5Proxy", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(proxy.Port()))),
++		"Socks5ProxyUsername", proxy.Username(),
++		"Socks5ProxyPassword", proxy.Password(),
++		"DisableNetwork", "0",
++	)...); err != nil {
++		return E.Cause(err, "configure bundled Tor upstream")
+ 	}
++	// Confirm that Tor owns the private client socket.
++	info, err := instance.Control.GetInfo("net/listeners/socks")
++	if err != nil || len(info) != 1 || info[0].Val != listen {
++		return E.New("bundled Tor client socket unavailable")
++	}
++	t.socksClient = socks.NewClient(localDialer, M.Socksaddr{}, socks.Version5, "", "")
++	return nil
+ }
+ 
+ func (t *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+-	t.logger.InfoContext(ctx, "outbound connection to ", destination)
+-	return t.socksClient.DialContext(ctx, network, destination)
++	if N.NetworkName(network) != N.NetworkTCP {
++		return nil, os.ErrInvalid
++	}
++	return t.socksClient.DialContext(ctx, N.NetworkTCP, destination)
+ }
+ 
+ func (t *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+diff --git a/protocol/tor/outbound_test.go b/protocol/tor/outbound_test.go
+new file mode 100644
+index 0000000..f97a452
+--- /dev/null
++++ b/protocol/tor/outbound_test.go
+@@ -0,0 +1,23 @@
++package tor
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	"github.com/sagernet/sing-box/option"
++)
++
++func TestRaahTorRejectsProfileLaunchSettings(t *testing.T) {
++	for _, options := range []option.TorOutboundOptions{
++		{ExecutablePath: "untrusted"},
++		{DataDirectory: "untrusted"},
++		{ExtraArgs: []string{"--version"}},
++		{Options: map[string]string{"SocksPort": "0.0.0.0:9050"}},
++	} {
++		_, err := NewOutbound(context.Background(), nil, nil, "tor", options)
++		if err == nil || !strings.Contains(err.Error(), "Tor launch settings are managed by Raah") {
++			t.Fatalf("Tor launch settings accepted or rejected for the wrong reason: %v", err)
++		}
++	}
++}
+diff --git a/protocol/tor/private_unix.go b/protocol/tor/private_unix.go
+new file mode 100644
+index 0000000..edc8a7c
+--- /dev/null
++++ b/protocol/tor/private_unix.go
+@@ -0,0 +1,18 @@
++//go:build !windows
++
++package tor
++
++import (
++	"os/exec"
++	"path/filepath"
++
++	"github.com/sagernet/sing-box/adapter"
++	N "github.com/sagernet/sing/common/network"
++)
++
++func configureTorProcess(*exec.Cmd) {}
++
++func privateSocks(scope *adapter.Scope, binary, dataDir string) (string, N.Dialer, error) {
++	path := filepath.Join(dataDir, "s")
++	return "unix:" + path, localSocksDialer{network: "unix", address: path}, nil
++}
+diff --git a/protocol/tor/private_windows.go b/protocol/tor/private_windows.go
+new file mode 100644
+index 0000000..fd10a4c
+--- /dev/null
++++ b/protocol/tor/private_windows.go
+@@ -0,0 +1,116 @@
++package tor
++
++import (
++	"net"
++	"os"
++	"os/exec"
++	"runtime"
++	"syscall"
++	"unsafe"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/protocol/tor/internal/wfp"
++	E "github.com/sagernet/sing/common/exceptions"
++	N "github.com/sagernet/sing/common/network"
++	"golang.org/x/sys/windows"
++)
++
++const wfpLoopbackFlag = 1
++
++func configureTorProcess(cmd *exec.Cmd) {
++	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
++}
++
++func privateSocks(scope *adapter.Scope, binary, dataDir string) (string, N.Dialer, error) {
++	reservation, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		return "", nil, err
++	}
++	defer reservation.Close()
++	address := reservation.Addr().(*net.TCPAddr)
++	if err = protectTorSocket(scope, binary, uint16(address.Port)); err != nil {
++		return "", nil, E.Cause(err, "secure bundled Tor loopback socket")
++	}
++	return address.String(), localSocksDialer{network: "tcp4", address: address.String()}, nil
++}
++
++func protectTorSocket(scope *adapter.Scope, binary string, port uint16) error {
++	corePath, err := os.Executable()
++	if err != nil {
++		return err
++	}
++	coreID, err := wfp.AppID(corePath)
++	if err != nil {
++		return err
++	}
++	defer wfp.Free(unsafe.Pointer(&coreID))
++	torID, err := wfp.AppID(binary)
++	if err != nil {
++		return err
++	}
++	defer wfp.Free(unsafe.Pointer(&torID))
++	layer, err := windows.GenerateGUID()
++	if err != nil {
++		return err
++	}
++	name, _ := windows.UTF16PtrFromString("Raah bundled Tor")
++	display := wfp.FWPM_DISPLAY_DATA0{Name: name}
++	session := wfp.FWPM_SESSION0{DisplayData: display, Flags: wfp.FWPM_SESSION_FLAG_DYNAMIC}
++	var engine uintptr
++	if err = wfp.Call("FwpmEngineOpen0", 0, 10, 0, uintptr(unsafe.Pointer(&session)), uintptr(unsafe.Pointer(&engine))); err != nil {
++		return err
++	}
++	scope.Add(func() error { wfp.Close(engine); return nil })
++	if err = wfp.Begin(engine); err != nil {
++		return err
++	}
++	defer wfp.Abort(engine)
++	if err = wfp.AddSublayer(engine, &wfp.FWPM_SUBLAYER0{
++		SubLayerKey: layer,
++		DisplayData: display,
++		Weight:      0xffff,
++	}); err != nil {
++		return err
++	}
++	addBlock := func(key windows.GUID, conditions []wfp.FWPM_FILTER_CONDITION0) error {
++		return wfp.AddFilter(engine, &wfp.FWPM_FILTER0{
++			DisplayData:         display,
++			LayerKey:            key,
++			SubLayerKey:         layer,
++			NumFilterConditions: uint32(len(conditions)),
++			FilterCondition:     &conditions[0],
++			Action:              wfp.FWPM_ACTION0{Type: wfp.FWP_ACTION_BLOCK},
++			Flags:               wfp.FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
++		})
++	}
++	for _, ale := range []windows.GUID{wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V4, wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V6} {
++		// The upstream SOCKS bridge is the only route out of tor.exe.
++		if err = addBlock(ale, []wfp.FWPM_FILTER_CONDITION0{
++			condition(wfp.FWPM_CONDITION_ALE_APP_ID, wfp.FWP_MATCH_EQUAL, wfp.FWP_BYTE_BLOB_TYPE, uintptr(unsafe.Pointer(torID))),
++			condition(wfp.ConditionFlags, wfp.FWP_MATCH_FLAGS_NONE_SET, wfp.FWP_UINT32, wfpLoopbackFlag),
++		}); err != nil {
++			return err
++		}
++		// Tor's SOCKS interface authenticates circuit isolation, not access.
++		// Block other local processes even while Raah's kill switch is disabled.
++		if err = addBlock(ale, []wfp.FWPM_FILTER_CONDITION0{
++			condition(wfp.FWPM_CONDITION_ALE_APP_ID, wfp.FWP_MATCH_NOT_EQUAL, wfp.FWP_BYTE_BLOB_TYPE, uintptr(unsafe.Pointer(coreID))),
++			condition(wfp.ConditionFlags, wfp.FWP_MATCH_FLAGS_ALL_SET, wfp.FWP_UINT32, wfpLoopbackFlag),
++			condition(wfp.FWPM_CONDITION_IP_PROTOCOL, wfp.FWP_MATCH_EQUAL, wfp.FWP_UINT8, syscall.IPPROTO_TCP),
++			condition(wfp.FWPM_CONDITION_IP_REMOTE_PORT, wfp.FWP_MATCH_EQUAL, wfp.FWP_UINT16, uintptr(port)),
++		}); err != nil {
++			return err
++		}
++	}
++	runtime.KeepAlive(coreID)
++	runtime.KeepAlive(torID)
++	return wfp.Commit(engine)
++}
++
++func condition(field windows.GUID, match, kind uint32, value uintptr) wfp.FWPM_FILTER_CONDITION0 {
++	return wfp.FWPM_FILTER_CONDITION0{
++		FieldKey:       field,
++		MatchType:      match,
++		ConditionValue: wfp.FWP_CONDITION_VALUE0{Type: kind, Value: value},
++	}
++}
+diff --git a/protocol/tor/runtime_linux_test.go b/protocol/tor/runtime_linux_test.go
+new file mode 100644
+index 0000000..e4ae7cd
+--- /dev/null
++++ b/protocol/tor/runtime_linux_test.go
+@@ -0,0 +1,62 @@
++//go:build linux && !android
++
++package tor
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/route"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++)
++
++func TestRaahTorRuntimeUsesProtectedBridge(t *testing.T) {
++	path := os.Getenv("RAAH_TEST_TOR_EXECUTABLE")
++	if path == "" {
++		t.Skip("set RAAH_TEST_TOR_EXECUTABLE to a verified Linux Tor Expert Bundle executable")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	log := logger.NOP()
++	ctx = service.ContextWith[adapter.ConnectionManager](ctx, route.NewConnectionManager(ctx, log))
++	scope := adapter.NewScope(ctx, log)
++	defer func() {
++		if err := scope.Close(); err != nil {
++			t.Error(err)
++		}
++	}()
++	dialer := &recordedRelayDialer{Dialer: N.SystemDialer, destination: make(chan M.Socksaddr, 1)}
++	outbound := &Outbound{ctx: ctx, logger: log, dialer: dialer, binary: path}
++	if err := outbound.Start(adapter.StartStateStart, scope); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case destination := <-dialer.destination:
++		if !destination.IsIP() || destination.Port == 0 || destination.Addr.IsLoopback() {
++			t.Fatalf("unexpected Tor relay destination: %v", destination)
++		}
++	case <-ctx.Done():
++		t.Fatal("Tor did not reach Raah’s protected relay dialer")
++	}
++}
++
++type recordedRelayDialer struct {
++	N.Dialer
++	destination chan M.Socksaddr
++}
++
++func (d *recordedRelayDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	select {
++	case d.destination <- destination:
++	default:
++	}
++	return nil, errors.New("the offline fixture records relay connection attempts")
++}

@@ -1,0 +1,12 @@
+Raah VPN 0.3.9 - Windows connection diagnostics
+
+The desktop bridge previously discarded every native error response and
+replaced it with "The Windows operation failed. Check the engine and system
+permissions." This concealed engine startup, configuration, process ownership
+and runtime transport failures. The interface now preserves the curated native
+message. Raw engine logs and configuration secrets are not returned.
+
+This is a diagnostics correction, not a verified fix for the reported Windows
+connection failure. The exact message on the affected Windows machine is still
+needed. The Windows build is cross-compiled on Linux; no physical Windows VPN
+connection has been tested here. Real Delay from 0.3.8 is retained.

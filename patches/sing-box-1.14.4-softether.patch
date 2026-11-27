@@ -1,0 +1,2065 @@
+diff --git a/include/registry.go b/include/registry.go
+index 9bb9220..96b1d73 100644
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -100,2 +100,3 @@ func OutboundRegistry() *outbound.Registry {
+ 	shadowtls.RegisterOutbound(registry)
++	registerSoftEtherOutbound(registry)
+ 	vless.RegisterOutbound(registry)
+diff --git a/include/softether.go b/include/softether.go
+new file mode 100644
+index 0000000..96e47bc
+--- /dev/null
++++ b/include/softether.go
+@@ -0,0 +1,12 @@
++//go:build with_gvisor
++
++package include
++
++import (
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/protocol/softether"
++)
++
++func registerSoftEtherOutbound(registry *outbound.Registry) {
++	softether.RegisterOutbound(registry)
++}
+diff --git a/include/softether_stub.go b/include/softether_stub.go
+new file mode 100644
+index 0000000..9c17a96
+--- /dev/null
++++ b/include/softether_stub.go
+@@ -0,0 +1,7 @@
++//go:build !with_gvisor
++
++package include
++
++import "github.com/sagernet/sing-box/adapter/outbound"
++
++func registerSoftEtherOutbound(registry *outbound.Registry) {}
+diff --git a/option/softether.go b/option/softether.go
+new file mode 100644
+index 0000000..8e3d7c3
+--- /dev/null
++++ b/option/softether.go
+@@ -0,0 +1,18 @@
++package option
++
++import "github.com/sagernet/sing/common/json/badoption"
++
++type SoftEtherOutboundOptions struct {
++	DialerOptions
++	ServerOptions
++	Hub      string               `json:"hub"`
++	Username string               `json:"username"`
++	Password string               `json:"password"`
++	TLS      *SoftEtherTLSOptions `json:"tls,omitempty"`
++}
++
++type SoftEtherTLSOptions struct {
++	Enabled     *bool                      `json:"enabled,omitempty"`
++	ServerName  string                     `json:"server_name,omitempty"`
++	Certificate badoption.Listable[string] `json:"certificate,omitempty"`
++}
+diff --git a/protocol/softether/internal/LICENSE b/protocol/softether/internal/LICENSE
+new file mode 100644
+index 0000000..261eeb9
+--- /dev/null
++++ b/protocol/softether/internal/LICENSE
+@@ -0,0 +1,201 @@
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/protocol/softether/internal/NOTICE b/protocol/softether/internal/NOTICE
+new file mode 100644
+index 0000000..736e90a
+--- /dev/null
++++ b/protocol/softether/internal/NOTICE
+@@ -0,0 +1,31 @@
++secon
++Copyright 2026 mikuta0407
++
++This product is licensed under the Apache License, Version 2.0 (see LICENSE).
++
++SoftEther VPN protocol compatibility
++------------------------------------
++secon is an independent, compatible implementation of the SoftEther VPN client
++protocol. It does not contain source code from SoftEther VPN. The protocol was
++implemented by studying the SoftEther VPN source code
++(https://github.com/SoftEtherVPN/SoftEtherVPN, Apache License 2.0);
++docs/PROTOCOL.md summarizes that protocol and cites the relevant source files.
++
++secon is not affiliated with, endorsed by, or sponsored by the SoftEther VPN
++Project, SoftEther Corporation, or the University of Tsukuba.
++"SoftEther" is used only to describe protocol compatibility.
++
++Third-party components
++----------------------
++secon depends on third-party Go modules under their own licenses, including:
++  - gVisor (Apache-2.0)
++  - Fyne (BSD-3-Clause)
++  - github.com/insomniacslk/dhcp (BSD-3-Clause)
++  - github.com/vishvananda/netlink (Apache-2.0)
++  - github.com/BurntSushi/toml (MIT)
++See go.mod for the complete list.
++
++Raah adapts the native client protocol, DHCPv4, and userspace networking
++from secon commit 8fd0dfac032fd423aeb3a7c24ca360bfbbbddee2
++(https://github.com/mikuta0407/secon), using sing-box's SagerNet gVisor fork
++and existing DHCP module. The copied Go files have been modified.
+diff --git a/protocol/softether/internal/l2/dhcp.go b/protocol/softether/internal/l2/dhcp.go
+new file mode 100644
+index 0000000..77f35f3
+--- /dev/null
++++ b/protocol/softether/internal/l2/dhcp.go
+@@ -0,0 +1,230 @@
++// Adapted from secon, copyright 2026 mikuta0407. See ../NOTICE.
++
++package l2
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"sync"
++	"time"
++
++	"github.com/insomniacslk/dhcp/dhcpv4"
++)
++
++// Lease contains the DHCP configuration for the Ethernet interface.
++type Lease struct {
++	IP        netip.Prefix
++	Router    netip.Addr
++	DNS       []netip.Addr
++	Domain    string     // Domain name (option 15).
++	Server    netip.Addr // Server identifier.
++	MTU       int        // Zero means no supplied MTU.
++	LeaseTime time.Duration
++	Acquired  time.Time
++}
++
++// RenewAt returns the T1 renewal time at half the lease lifetime.
++func (l *Lease) RenewAt() time.Time { return l.Acquired.Add(l.LeaseTime / 2) }
++
++// Expires returns the end of the lease.
++func (l *Lease) Expires() time.Time { return l.Acquired.Add(l.LeaseTime) }
++
++// Renewable indicates a finite DHCP lease.
++func (l *Lease) Renewable() bool { return l.LeaseTime > 0 }
++
++// DHCPClient implements DHCPv4 at the Ethernet layer.
++// HandleFrame receives frames and the send callback writes them.
++type DHCPClient struct {
++	mac      net.HardwareAddr
++	hostname string
++	send     func([]byte) error
++
++	mu      sync.Mutex
++	xid     dhcpv4.TransactionID
++	replies chan *dhcpv4.DHCPv4
++}
++
++func NewDHCPClient(mac net.HardwareAddr, hostname string, send func([]byte) error) *DHCPClient {
++	return &DHCPClient{mac: mac, hostname: hostname, send: send, replies: make(chan *dhcpv4.DHCPv4, 8)}
++}
++
++// HandleFrame consumes DHCP replies that match this client.
++func (c *DHCPClient) HandleFrame(f []byte) bool {
++	p, ok := ParseUDP(f)
++	if !ok || p.DstPort != dhcpv4.ClientPort || p.SrcPort != dhcpv4.ServerPort {
++		return false
++	}
++	if !bytes.Equal(p.DstMAC, c.mac) && !bytes.Equal(p.DstMAC, BroadcastMAC) {
++		return false
++	}
++	m, err := dhcpv4.FromBytes(p.Payload)
++	if err != nil || !bytes.Equal(m.ClientHWAddr, c.mac) {
++		return true
++	}
++	c.mu.Lock()
++	match := m.TransactionID == c.xid
++	c.mu.Unlock()
++	if match {
++		select {
++		case c.replies <- m:
++		default:
++		}
++	}
++	return true
++}
++
++func (c *DHCPClient) newXID() dhcpv4.TransactionID {
++	xid, _ := dhcpv4.GenerateTransactionID()
++	c.mu.Lock()
++	c.xid = xid
++	c.mu.Unlock()
++	// Discard any replies left from the previous transaction.
++	for {
++		select {
++		case <-c.replies:
++		default:
++			return xid
++		}
++	}
++}
++
++func (c *DHCPClient) broadcast(m *dhcpv4.DHCPv4) error {
++	return c.send(BuildUDP(UDPPacket{
++		SrcMAC: c.mac, DstMAC: BroadcastMAC,
++		SrcIP: netip.IPv4Unspecified(), DstIP: netip.AddrFrom4([4]byte{255, 255, 255, 255}),
++		SrcPort: dhcpv4.ClientPort, DstPort: dhcpv4.ServerPort,
++		Payload: m.ToBytes(),
++	}))
++}
++
++// Exchange sends a DHCP message and retries with exponential backoff.
++func (c *DHCPClient) exchange(ctx context.Context, m *dhcpv4.DHCPv4, want dhcpv4.MessageType) (*dhcpv4.DHCPv4, error) {
++	wait := 2 * time.Second
++	for {
++		if err := c.broadcast(m); err != nil {
++			return nil, err
++		}
++		timer := time.NewTimer(wait)
++		for {
++			select {
++			case <-ctx.Done():
++				timer.Stop()
++				return nil, ctx.Err()
++			case <-timer.C:
++			case r := <-c.replies:
++				switch r.MessageType() {
++				case want:
++					timer.Stop()
++					return r, nil
++				case dhcpv4.MessageTypeNak:
++					timer.Stop()
++					return nil, errors.New("dhcp: NAK")
++				}
++				continue
++			}
++			break
++		}
++		wait = min(wait*2, 16*time.Second)
++	}
++}
++
++func (c *DHCPClient) modifiers() []dhcpv4.Modifier {
++	mods := []dhcpv4.Modifier{
++		dhcpv4.WithHwAddr(c.mac),
++		dhcpv4.WithBroadcast(true),
++		dhcpv4.WithRequestedOptions(dhcpv4.OptionSubnetMask, dhcpv4.OptionRouter,
++			dhcpv4.OptionDomainNameServer, dhcpv4.OptionInterfaceMTU, dhcpv4.OptionDomainName),
++		dhcpv4.WithOption(dhcpv4.OptClientIdentifier(append([]byte{1}, c.mac...))),
++	}
++	if c.hostname != "" {
++		mods = append(mods, dhcpv4.WithOption(dhcpv4.OptHostName(c.hostname)))
++	}
++	return mods
++}
++
++// Acquire obtains a lease through DISCOVER, OFFER, REQUEST and ACK.
++func (c *DHCPClient) Acquire(ctx context.Context) (*Lease, error) {
++	disc, err := dhcpv4.NewDiscovery(c.mac, c.modifiers()...)
++	if err != nil {
++		return nil, err
++	}
++	disc.TransactionID = c.newXID()
++	offer, err := c.exchange(ctx, disc, dhcpv4.MessageTypeOffer)
++	if err != nil {
++		return nil, fmt.Errorf("dhcp discover: %w", err)
++	}
++	req, err := dhcpv4.NewRequestFromOffer(offer, c.modifiers()...)
++	if err != nil {
++		return nil, err
++	}
++	ack, err := c.exchange(ctx, req, dhcpv4.MessageTypeAck)
++	if err != nil {
++		return nil, fmt.Errorf("dhcp request: %w", err)
++	}
++	return leaseFromAck(ack)
++}
++
++// Renew broadcasts a REQUEST to extend the active lease.
++func (c *DHCPClient) Renew(ctx context.Context, l *Lease) (*Lease, error) {
++	ip := l.IP.Addr().AsSlice()
++	req, err := dhcpv4.New(append(c.modifiers(),
++		dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
++		dhcpv4.WithClientIP(ip),
++	)...)
++	if err != nil {
++		return nil, err
++	}
++	req.TransactionID = c.newXID()
++	ack, err := c.exchange(ctx, req, dhcpv4.MessageTypeAck)
++	if err != nil {
++		return nil, fmt.Errorf("dhcp renew: %w", err)
++	}
++	return leaseFromAck(ack)
++}
++
++// Release returns the lease without waiting for a reply.
++func (c *DHCPClient) Release(l *Lease) error {
++	m, err := dhcpv4.New(
++		dhcpv4.WithHwAddr(c.mac),
++		dhcpv4.WithMessageType(dhcpv4.MessageTypeRelease),
++		dhcpv4.WithClientIP(l.IP.Addr().AsSlice()),
++		dhcpv4.WithOption(dhcpv4.OptServerIdentifier(l.Server.AsSlice())),
++	)
++	if err != nil {
++		return err
++	}
++	return c.broadcast(m)
++}
++
++func leaseFromAck(ack *dhcpv4.DHCPv4) (*Lease, error) {
++	ip, ok := netip.AddrFromSlice(ack.YourIPAddr.To4())
++	if !ok || ip.IsUnspecified() {
++		return nil, errors.New("dhcp: ACK without address")
++	}
++	bits := 24
++	if m := ack.SubnetMask(); m != nil {
++		bits, _ = m.Size()
++	}
++	l := &Lease{IP: netip.PrefixFrom(ip, bits), Acquired: time.Now()}
++	if rs := ack.Router(); len(rs) > 0 {
++		l.Router, _ = netip.AddrFromSlice(rs[0].To4())
++	}
++	for _, d := range ack.DNS() {
++		if a, ok := netip.AddrFromSlice(d.To4()); ok {
++			l.DNS = append(l.DNS, a)
++		}
++	}
++	if s := ack.ServerIdentifier(); s != nil {
++		l.Server, _ = netip.AddrFromSlice(s.To4())
++	}
++	if mtu, err := dhcpv4.GetUint16(dhcpv4.OptionInterfaceMTU, ack.Options); err == nil {
++		l.MTU = int(mtu)
++	}
++	l.Domain = ack.DomainName()
++	l.LeaseTime = ack.IPAddressLeaseTime(time.Hour)
++	return l, nil
++}
+diff --git a/protocol/softether/internal/l2/packet.go b/protocol/softether/internal/l2/packet.go
+new file mode 100644
+index 0000000..9eccf2b
+--- /dev/null
++++ b/protocol/softether/internal/l2/packet.go
+@@ -0,0 +1,117 @@
++// Adapted from secon, copyright 2026 mikuta0407. See ../NOTICE.
++
++// Package l2 supplies DHCPv4 and its Ethernet/IPv4/UDP framing.
++package l2
++
++import (
++	"encoding/binary"
++	"net"
++	"net/netip"
++)
++
++const (
++	EtherTypeIPv4 = 0x0800
++	EtherTypeARP  = 0x0806
++	EtherTypeIPv6 = 0x86dd
++
++	ethHeaderLen  = 14
++	ipv4HeaderLen = 20
++	udpHeaderLen  = 8
++)
++
++var BroadcastMAC = net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
++
++// UDPPacket represents an Ethernet frame carrying UDP over IPv4.
++type UDPPacket struct {
++	SrcMAC, DstMAC   net.HardwareAddr
++	SrcIP, DstIP     netip.Addr
++	SrcPort, DstPort uint16
++	Payload          []byte
++}
++
++// BuildUDP constructs the frame and calculates its UDP checksum.
++func BuildUDP(p UDPPacket) []byte {
++	total := ipv4HeaderLen + udpHeaderLen + len(p.Payload)
++	f := make([]byte, ethHeaderLen+total)
++	copy(f[0:6], p.DstMAC)
++	copy(f[6:12], p.SrcMAC)
++	binary.BigEndian.PutUint16(f[12:14], EtherTypeIPv4)
++
++	ip := f[ethHeaderLen:]
++	ip[0] = 0x45
++	binary.BigEndian.PutUint16(ip[2:4], uint16(total))
++	ip[8] = 64 // TTL
++	ip[9] = 17 // UDP
++	src, dst := p.SrcIP.As4(), p.DstIP.As4()
++	copy(ip[12:16], src[:])
++	copy(ip[16:20], dst[:])
++	binary.BigEndian.PutUint16(ip[10:12], ^checksum(ip[:ipv4HeaderLen], 0))
++
++	udp := ip[ipv4HeaderLen:]
++	binary.BigEndian.PutUint16(udp[0:2], p.SrcPort)
++	binary.BigEndian.PutUint16(udp[2:4], p.DstPort)
++	binary.BigEndian.PutUint16(udp[4:6], uint16(udpHeaderLen+len(p.Payload)))
++	copy(udp[udpHeaderLen:], p.Payload)
++
++	// Checksum the UDP segment with its pseudo-header.
++	var pseudo [12]byte
++	copy(pseudo[0:4], src[:])
++	copy(pseudo[4:8], dst[:])
++	pseudo[9] = 17
++	binary.BigEndian.PutUint16(pseudo[10:12], uint16(udpHeaderLen+len(p.Payload)))
++	cs := ^checksum(udp[:udpHeaderLen+len(p.Payload)], uint32(checksum(pseudo[:], 0)))
++	if cs == 0 {
++		cs = 0xffff
++	}
++	binary.BigEndian.PutUint16(udp[6:8], cs)
++	return f
++}
++
++// ParseUDP decodes an Ethernet/IPv4/UDP frame.
++// The returned payload aliases the input.
++func ParseUDP(f []byte) (p UDPPacket, ok bool) {
++	if len(f) < ethHeaderLen+ipv4HeaderLen+udpHeaderLen || binary.BigEndian.Uint16(f[12:14]) != EtherTypeIPv4 {
++		return p, false
++	}
++	ip := f[ethHeaderLen:]
++	ihl := int(ip[0]&0x0f) * 4
++	if ip[0]>>4 != 4 || ihl < ipv4HeaderLen || ip[9] != 17 || len(ip) < ihl+udpHeaderLen {
++		return p, false
++	}
++	// Ignore fragments.
++	if binary.BigEndian.Uint16(ip[6:8])&0x3fff != 0 {
++		return p, false
++	}
++	total := int(binary.BigEndian.Uint16(ip[2:4]))
++	if total < ihl+udpHeaderLen || total > len(ip) {
++		return p, false
++	}
++	udp := ip[ihl:total]
++	ulen := int(binary.BigEndian.Uint16(udp[4:6]))
++	if ulen < udpHeaderLen || ulen > len(udp) {
++		return p, false
++	}
++	p.DstMAC = net.HardwareAddr(f[0:6])
++	p.SrcMAC = net.HardwareAddr(f[6:12])
++	p.SrcIP = netip.AddrFrom4([4]byte(ip[12:16]))
++	p.DstIP = netip.AddrFrom4([4]byte(ip[16:20]))
++	p.SrcPort = binary.BigEndian.Uint16(udp[0:2])
++	p.DstPort = binary.BigEndian.Uint16(udp[2:4])
++	p.Payload = udp[udpHeaderLen:ulen]
++	return p, true
++}
++
++func checksum(b []byte, initial uint32) uint16 {
++	sum := initial
++	for len(b) >= 2 {
++		sum += uint32(binary.BigEndian.Uint16(b))
++		b = b[2:]
++	}
++	if len(b) == 1 {
++		sum += uint32(b[0]) << 8
++	}
++	for sum > 0xffff {
++		sum = (sum >> 16) + (sum & 0xffff)
++	}
++	return uint16(sum)
++}
+diff --git a/protocol/softether/internal/proto/client.go b/protocol/softether/internal/proto/client.go
+new file mode 100644
+index 0000000..1460e2b
+--- /dev/null
++++ b/protocol/softether/internal/proto/client.go
+@@ -0,0 +1,258 @@
++// Adapted from secon, copyright 2026 mikuta0407. See ../NOTICE.
++
++package proto
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"crypto/rand"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"time"
++)
++
++// Authentication method IDs.
++const (
++	AuthAnonymous = 0
++	AuthPassword  = 1
++)
++
++const (
++	clientStr   = "Raah SoftEther Client"
++	clientVer   = 502
++	clientBuild = 5187
++
++	connectingTimeout = 15 * time.Second
++	maxNoop           = 30
++)
++
++// LoginConfig holds the native account credentials.
++type LoginConfig struct {
++	Hub      string
++	Username string
++	Password string // Used for password authentication.
++	AuthType uint32
++	UniqueID []byte // Optional 20-byte ID. The default is random.
++}
++
++// Hello is the server greeting and authentication challenge.
++type Hello struct {
++	Server  string
++	Version uint32
++	Build   uint32
++	Random  []byte
++}
++
++// Welcome contains the negotiated session parameters.
++type Welcome struct {
++	SessionName    string
++	ConnectionName string
++	SessionKey     []byte
++	MaxConnection  uint32
++	UseEncrypt     bool
++	UseCompress    bool
++	Timeout        time.Duration
++	Message        string
++}
++
++// ServerError carries a SoftEther server error code.
++type ServerError struct{ Code uint32 }
++
++var errorNames = map[uint32]string{
++	1: "connect failed", 2: "server is not VPN", 3: "disconnected", 4: "protocol error",
++	7: "auth type not supported", 8: "hub not found", 9: "authentication failed",
++	10: "hub stopping", 11: "session removed", 12: "access denied", 13: "session timeout",
++	14: "invalid protocol", 15: "too many connection", 16: "hub is busy",
++	20: "too many user session", 23: "internal error", 33: "not supported",
++	63: "too many user", 105: "server can't accept", 109: "ip address denied",
++}
++
++func (e *ServerError) Error() string {
++	if n, ok := errorNames[e.Code]; ok {
++		return fmt.Sprintf("server error %d (%s)", e.Code, n)
++	}
++	return fmt.Sprintf("server error %d", e.Code)
++}
++
++// Handshake exchanges the signature, Hello, login and Welcome over TLS.
++// The returned session exchanges Ethernet frames.
++func Handshake(ctx context.Context, conn net.Conn, cfg LoginConfig) (*Session, *Hello, error) {
++	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++	defer stop()
++	setDeadline := func() {
++		deadline := time.Now().Add(connectingTimeout)
++		if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
++			deadline = contextDeadline
++		}
++		_ = conn.SetDeadline(deadline)
++	}
++	setDeadline()
++	defer conn.SetDeadline(time.Time{})
++
++	br := bufio.NewReader(conn)
++	host := conn.RemoteAddr().String()
++	if h, _, err := net.SplitHostPort(host); err == nil {
++		host = h
++	}
++
++	// The server sends Hello in response to the signature.
++	if err := writeHTTP(conn, "/vpnsvc/connect.cgi", host, "image/jpeg", []byte("VPNCONNECT")); err != nil {
++		return nil, nil, err
++	}
++	hp, err := readPackResponse(br)
++	if err != nil {
++		return nil, nil, fmt.Errorf("hello: %w", err)
++	}
++	if code := hp.GetInt("error"); code != 0 {
++		return nil, nil, &ServerError{code}
++	}
++	hello := &Hello{Version: hp.GetInt("version"), Build: hp.GetInt("build")}
++	hello.Server, _ = hp.GetStr("hello")
++	hello.Random, _ = hp.GetData("random")
++	if hello.Server == "" || len(hello.Random) != SHA0Size {
++		return nil, nil, &ServerError{2}
++	}
++
++	// Authenticate the user.
++	if err := writeHTTP(conn, "/vpnsvc/vpn.cgi", host, "application/octet-stream", loginPack(cfg, hello.Random).Marshal()); err != nil {
++		return nil, nil, err
++	}
++	var wp *Pack
++	for i := 0; ; i++ {
++		// The server can send noop responses while awaiting authentication.
++		setDeadline()
++		if wp, err = readPackResponse(br); err != nil {
++			return nil, nil, fmt.Errorf("welcome: %w", err)
++		}
++		if wp.GetInt("noop") != 2 {
++			break
++		}
++		if i >= maxNoop {
++			return nil, nil, errors.New("welcome: authentication did not finish (too many noop packets)")
++		}
++	}
++	if code := wp.GetInt("error"); code != 0 {
++		return nil, nil, &ServerError{code}
++	}
++	if wp.GetInt("Redirect") != 0 {
++		return nil, nil, errors.New("cluster redirect is not supported yet")
++	}
++	w, err := parseWelcome(wp)
++	if err != nil {
++		return nil, nil, err
++	}
++	if !w.UseEncrypt || w.UseCompress {
++		return nil, nil, fmt.Errorf("unsupported session parameters (encrypt=%v compress=%v)", w.UseEncrypt, w.UseCompress)
++	}
++	if !stop() && ctx.Err() != nil {
++		return nil, nil, ctx.Err()
++	}
++	return newSession(conn, br, w), hello, nil
++}
++
++func loginPack(cfg LoginConfig, random []byte) *Pack {
++	p := NewPack()
++	p.AddStr("method", "login")
++	p.AddStr("hubname", cfg.Hub)
++	p.AddStr("username", cfg.Username)
++	p.AddInt("authtype", cfg.AuthType)
++	if cfg.AuthType == AuthPassword {
++		sp := SecurePassword(HashPassword(cfg.Username, cfg.Password), random)
++		p.AddData("secure_password", sp[:])
++	}
++	// Require TLS and use a single full-duplex TCP connection.
++	p.AddInt("use_encrypt", 1)
++	p.AddInt("use_compress", 0)
++	p.AddInt("max_connection", 1)
++	p.AddInt("half_connection", 0)
++	p.AddBool("qos", false)
++	p.AddInt("protocol", 0)
++
++	p.AddStr("hello", clientStr)
++	p.AddInt("version", clientVer)
++	p.AddInt("build", clientBuild)
++	p.AddStr("client_str", clientStr)
++	p.AddInt("client_ver", clientVer)
++	p.AddInt("client_build", clientBuild)
++	p.AddInt("client_id", 0)
++
++	uid := cfg.UniqueID
++	if len(uid) != 20 {
++		uid = make([]byte, 20)
++		rand.Read(uid)
++	}
++	p.AddData("unique_id", uid)
++	return p
++}
++
++func parseWelcome(p *Pack) (*Welcome, error) {
++	w := &Welcome{
++		MaxConnection: max(p.GetInt("max_connection"), 1),
++		UseEncrypt:    p.GetBool("use_encrypt"),
++		UseCompress:   p.GetBool("use_compress"),
++		Timeout:       time.Duration(p.GetInt("timeout")) * time.Millisecond,
++	}
++	w.SessionName, _ = p.GetStr("session_name")
++	w.ConnectionName, _ = p.GetStr("connection_name")
++	w.SessionKey, _ = p.GetData("session_key")
++	if msg, ok := p.GetData("Msg"); ok {
++		w.Message = string(msg)
++	}
++	if w.SessionName == "" || w.ConnectionName == "" || len(w.SessionKey) != 20 {
++		return nil, errors.New("invalid welcome pack")
++	}
++	if w.Timeout == 0 {
++		w.Timeout = 30 * time.Second
++	}
++	w.Timeout = min(5*time.Minute, max(time.Second, w.Timeout))
++	return w, nil
++}
++
++func writeHTTP(w io.Writer, path, host, contentType string, body []byte) error {
++	var b bytes.Buffer
++	fmt.Fprintf(&b, "POST %s HTTP/1.1\r\n", path)
++	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().UTC().Format(http.TimeFormat))
++	fmt.Fprintf(&b, "Host: %s\r\n", host)
++	b.WriteString("Keep-Alive: timeout=15; max=19\r\nConnection: Keep-Alive\r\n")
++	fmt.Fprintf(&b, "Content-Type: %s\r\n", contentType)
++	fmt.Fprintf(&b, "Content-Length: %d\r\n\r\n", len(body))
++	b.Write(body)
++	_, err := w.Write(b.Bytes())
++	return err
++}
++
++// readPackResponse consumes just the HTTP headers and PACK body. Bytes after
++// it belong to the next PACK or to the Ethernet data channel.
++func readPackResponse(br *bufio.Reader) (*Pack, error) {
++	const maxResponseHeader = 16 << 10
++	const maxPackBody = 1 << 20
++	var headers bytes.Buffer
++	for {
++		line, err := br.ReadSlice('\n')
++		if err != nil {
++			return nil, err
++		}
++		if headers.Len()+len(line) > maxResponseHeader {
++			return nil, errors.New("SoftEther HTTP headers too large")
++		}
++		headers.Write(line)
++		if bytes.Equal(line, []byte("\r\n")) || bytes.Equal(line, []byte("\n")) {
++			break
++		}
++	}
++	resp, err := http.ReadResponse(bufio.NewReader(&headers), nil)
++	if err != nil {
++		return nil, err
++	}
++	if resp.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("HTTP status %s", resp.Status)
++	}
++	if len(resp.TransferEncoding) != 0 || resp.ContentLength <= 0 || resp.ContentLength > maxPackBody {
++		return nil, fmt.Errorf("invalid SoftEther PACK length %d", resp.ContentLength)
++	}
++	return ReadPack(br, int(resp.ContentLength))
++}
+diff --git a/protocol/softether/internal/proto/pack.go b/protocol/softether/internal/proto/pack.go
+new file mode 100644
+index 0000000..e49fd25
+--- /dev/null
++++ b/protocol/softether/internal/proto/pack.go
+@@ -0,0 +1,274 @@
++// Adapted from secon, copyright 2026 mikuta0407. See ../NOTICE.
++
++package proto
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"strings"
++)
++
++// PACK wire value types.
++const (
++	TypeInt    uint32 = 0
++	TypeData   uint32 = 1
++	TypeStr    uint32 = 2
++	TypeUniStr uint32 = 3
++	TypeInt64  uint32 = 4
++)
++
++const (
++	maxElementNameLen = 63
++	maxPackElements   = 1024
++	maxPackValues     = 1024
++	maxPackDataSize   = 1 << 20
++)
++
++// Element is one named value from a PACK.
++// Int, Int64, Data, and Str/UniStr use uint32, uint64, []byte, and string.
++type Element struct {
++	Name   string
++	Type   uint32
++	Values []any
++}
++
++// Pack stores elements keyed by a case-insensitive name.
++type Pack struct {
++	elems []*Element
++}
++
++func NewPack() *Pack { return &Pack{} }
++
++func (p *Pack) find(name string) *Element {
++	for _, e := range p.elems {
++		if strings.EqualFold(e.Name, name) {
++			return e
++		}
++	}
++	return nil
++}
++
++// Replace an existing element because the server rejects duplicate names.
++func (p *Pack) set(name string, typ uint32, v any) {
++	if e := p.find(name); e != nil {
++		e.Type, e.Values = typ, []any{v}
++		return
++	}
++	p.elems = append(p.elems, &Element{Name: name, Type: typ, Values: []any{v}})
++}
++
++func (p *Pack) AddInt(name string, v uint32)    { p.set(name, TypeInt, v) }
++func (p *Pack) AddInt64(name string, v uint64)  { p.set(name, TypeInt64, v) }
++func (p *Pack) AddData(name string, v []byte)   { p.set(name, TypeData, v) }
++func (p *Pack) AddStr(name string, v string)    { p.set(name, TypeStr, v) }
++func (p *Pack) AddUniStr(name string, v string) { p.set(name, TypeUniStr, v) }
++
++func (p *Pack) AddBool(name string, v bool) {
++	var i uint32
++	if v {
++		i = 1
++	}
++	p.AddInt(name, i)
++}
++
++func (p *Pack) value(name string, typ uint32) (any, bool) {
++	e := p.find(name)
++	if e == nil || e.Type != typ || len(e.Values) == 0 {
++		return nil, false
++	}
++	return e.Values[0], true
++}
++
++// GetInt returns zero for an absent element or a mismatched value type.
++func (p *Pack) GetInt(name string) uint32 {
++	v, _ := p.value(name, TypeInt)
++	i, _ := v.(uint32)
++	return i
++}
++
++func (p *Pack) GetBool(name string) bool { return p.GetInt(name) != 0 }
++
++func (p *Pack) GetInt64(name string) uint64 {
++	v, _ := p.value(name, TypeInt64)
++	i, _ := v.(uint64)
++	return i
++}
++
++func (p *Pack) GetData(name string) ([]byte, bool) {
++	v, ok := p.value(name, TypeData)
++	b, _ := v.([]byte)
++	return b, ok
++}
++
++func (p *Pack) GetStr(name string) (string, bool) {
++	v, ok := p.value(name, TypeStr)
++	s, _ := v.(string)
++	return s, ok
++}
++
++func (p *Pack) GetUniStr(name string) (string, bool) {
++	v, ok := p.value(name, TypeUniStr)
++	s, _ := v.(string)
++	return s, ok
++}
++
++// Elements returns the named elements.
++func (p *Pack) Elements() []*Element { return p.elems }
++
++// Marshal encodes a PACK for transmission.
++func (p *Pack) Marshal() []byte {
++	b := binary.BigEndian.AppendUint32(nil, uint32(len(p.elems)))
++	for _, e := range p.elems {
++		// Name lengths include one byte for a terminator that is omitted.
++		b = binary.BigEndian.AppendUint32(b, uint32(len(e.Name)+1))
++		b = append(b, e.Name...)
++		b = binary.BigEndian.AppendUint32(b, e.Type)
++		b = binary.BigEndian.AppendUint32(b, uint32(len(e.Values)))
++		for _, v := range e.Values {
++			switch e.Type {
++			case TypeInt:
++				b = binary.BigEndian.AppendUint32(b, v.(uint32))
++			case TypeInt64:
++				b = binary.BigEndian.AppendUint64(b, v.(uint64))
++			case TypeData:
++				d := v.([]byte)
++				b = binary.BigEndian.AppendUint32(b, uint32(len(d)))
++				b = append(b, d...)
++			case TypeStr:
++				s := v.(string)
++				b = binary.BigEndian.AppendUint32(b, uint32(len(s)))
++				b = append(b, s...)
++			case TypeUniStr:
++				// UNISTR includes its terminator in both size and payload.
++				s := v.(string)
++				b = binary.BigEndian.AppendUint32(b, uint32(len(s)+1))
++				b = append(b, s...)
++				b = append(b, 0)
++			}
++		}
++	}
++	return b
++}
++
++var errPackTruncated = errors.New("pack: truncated")
++
++type packReader struct{ b []byte }
++
++func (r *packReader) u32() (uint32, error) {
++	if len(r.b) < 4 {
++		return 0, errPackTruncated
++	}
++	v := binary.BigEndian.Uint32(r.b)
++	r.b = r.b[4:]
++	return v, nil
++}
++
++func (r *packReader) u64() (uint64, error) {
++	if len(r.b) < 8 {
++		return 0, errPackTruncated
++	}
++	v := binary.BigEndian.Uint64(r.b)
++	r.b = r.b[8:]
++	return v, nil
++}
++
++func (r *packReader) bytes(n uint32) ([]byte, error) {
++	if uint64(len(r.b)) < uint64(n) {
++		return nil, errPackTruncated
++	}
++	v := r.b[:n:n]
++	r.b = r.b[n:]
++	return v, nil
++}
++
++// UnmarshalPack reads a PACK from its wire format.
++func UnmarshalPack(data []byte) (*Pack, error) {
++	r := &packReader{b: data}
++	n, err := r.u32()
++	if err != nil {
++		return nil, err
++	}
++	if n > maxPackElements {
++		return nil, fmt.Errorf("pack: too many elements (%d)", n)
++	}
++	p := NewPack()
++	for i := uint32(0); i < n; i++ {
++		nameLen, err := r.u32()
++		if err != nil {
++			return nil, err
++		}
++		if nameLen == 0 {
++			return nil, errors.New("pack: invalid element name length")
++		}
++		name, err := r.bytes(nameLen - 1)
++		if err != nil {
++			return nil, err
++		}
++		if len(name) > maxElementNameLen {
++			name = name[:maxElementNameLen]
++		}
++		typ, err := r.u32()
++		if err != nil {
++			return nil, err
++		}
++		num, err := r.u32()
++		if err != nil {
++			return nil, err
++		}
++		if num == 0 || num > maxPackValues || uint64(num)*4 > uint64(len(r.b)) {
++			return nil, fmt.Errorf("pack: element %q has invalid value count %d", name, num)
++		}
++		e := &Element{Name: string(name), Type: typ, Values: make([]any, 0, num)}
++		for j := uint32(0); j < num; j++ {
++			var v any
++			switch typ {
++			case TypeInt:
++				v, err = r.u32()
++			case TypeInt64:
++				v, err = r.u64()
++			case TypeData, TypeStr, TypeUniStr:
++				var size uint32
++				if size, err = r.u32(); err != nil {
++					break
++				}
++				if size > maxPackDataSize {
++					return nil, fmt.Errorf("pack: element %q too large", name)
++				}
++				var d []byte
++				if d, err = r.bytes(size); err != nil {
++					break
++				}
++				switch typ {
++				case TypeData:
++					v = append([]byte(nil), d...)
++				case TypeStr:
++					v = string(d)
++				default:
++					v = strings.TrimRight(string(d), "\x00")
++				}
++			default:
++				return nil, fmt.Errorf("pack: element %q has unknown type %d", name, typ)
++			}
++			if err != nil {
++				return nil, err
++			}
++			e.Values = append(e.Values, v)
++		}
++		if p.find(e.Name) != nil {
++			return nil, fmt.Errorf("pack: duplicate element %q", e.Name)
++		}
++		p.elems = append(p.elems, e)
++	}
++	return p, nil
++}
++
++// ReadPack decodes one PACK of the declared size.
++func ReadPack(r io.Reader, size int) (*Pack, error) {
++	buf := make([]byte, size)
++	if _, err := io.ReadFull(r, buf); err != nil {
++		return nil, err
++	}
++	return UnmarshalPack(buf)
++}
+diff --git a/protocol/softether/internal/proto/password.go b/protocol/softether/internal/proto/password.go
+new file mode 100644
+index 0000000..1037587
+--- /dev/null
++++ b/protocol/softether/internal/proto/password.go
+@@ -0,0 +1,22 @@
++// Adapted from secon, copyright 2026 mikuta0407. See ../NOTICE.
++
++package proto
++
++import "strings"
++
++// HashPassword derives the SoftEther SHA-0 password digest.
++// Only ASCII letters in the username are converted to uppercase.
++func HashPassword(username, password string) [SHA0Size]byte {
++	upper := strings.Map(func(r rune) rune {
++		if 'a' <= r && r <= 'z' {
++			return r - 'a' + 'A'
++		}
++		return r
++	}, username)
++	return SHA0([]byte(password + upper))
++}
++
++// SecurePassword combines the digest with the server challenge.
++func SecurePassword(hashed [SHA0Size]byte, random []byte) [SHA0Size]byte {
++	return SHA0(append(hashed[:], random...))
++}
+diff --git a/protocol/softether/internal/proto/session.go b/protocol/softether/internal/proto/session.go
+new file mode 100644
+index 0000000..49f947e
+--- /dev/null
++++ b/protocol/softether/internal/proto/session.go
+@@ -0,0 +1,196 @@
++// Adapted from secon, copyright 2026 mikuta0407. See ../NOTICE.
++
++package proto
++
++import (
++	"bufio"
++	"crypto/rand"
++	"encoding/binary"
++	"fmt"
++	"io"
++	mrand "math/rand/v2"
++	"net"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++const (
++	keepAliveMagic   = 0xFFFFFFFF
++	maxKeepAliveSize = 512
++	// MaxFrameSize is the Ethernet frame limit without an FCS.
++	MaxFrameSize   = 1600
++	maxRecvBlock   = MaxFrameSize * 2
++	maxBlocksPerTx = 256
++)
++
++// Stats counts data frames and excludes keepalives.
++type Stats struct {
++	BytesIn, BytesOut     atomic.Uint64
++	PacketsIn, PacketsOut atomic.Uint64
++}
++
++// Stats returns the session traffic counters.
++func (s *Session) Stats() (bytesIn, bytesOut, packetsIn, packetsOut uint64) {
++	return s.stats.BytesIn.Load(), s.stats.BytesOut.Load(), s.stats.PacketsIn.Load(), s.stats.PacketsOut.Load()
++}
++
++// Session is the authenticated Ethernet data channel.
++// ReadFrame has one reader. WriteFrames supports concurrent callers.
++type Session struct {
++	Welcome *Welcome
++
++	conn net.Conn
++	r    *bufio.Reader
++
++	pending uint32 // Blocks remaining in the current batch.
++	hdr     [8]byte
++
++	stats Stats
++
++	wmu     sync.Mutex
++	wbuf    []byte
++	closing chan struct{}
++	once    sync.Once
++}
++
++func newSession(conn net.Conn, r *bufio.Reader, w *Welcome) *Session {
++	s := &Session{Welcome: w, conn: conn, r: r, closing: make(chan struct{})}
++	go s.keepAliveLoop()
++	return s
++}
++
++// ReadFrame places the next Ethernet frame in buf.
++// Keepalives are discarded. Reads time out after Welcome.Timeout.
++func (s *Session) ReadFrame(buf []byte) (int, error) {
++	for {
++		s.conn.SetReadDeadline(time.Now().Add(s.Welcome.Timeout))
++		if s.pending == 0 {
++			n, err := s.readU32()
++			if err != nil {
++				return 0, err
++			}
++			switch {
++			case n == 0:
++				continue
++			case n == keepAliveMagic:
++				size, err := s.readU32()
++				if err != nil {
++					return 0, err
++				}
++				if size > maxKeepAliveSize {
++					return 0, fmt.Errorf("invalid keepalive size %d", size)
++				}
++				if _, err := s.r.Discard(int(size)); err != nil {
++					return 0, err
++				}
++				continue
++			default:
++				s.pending = n
++			}
++		}
++
++		size, err := s.readU32()
++		if err != nil {
++			return 0, err
++		}
++		s.pending--
++		switch {
++		case size > maxRecvBlock:
++			return 0, fmt.Errorf("invalid block size %d", size)
++		case size == 0:
++			continue
++		case int(size) > len(buf) || size > MaxFrameSize:
++			if _, err := s.r.Discard(int(size)); err != nil {
++				return 0, err
++			}
++			continue
++		}
++		if _, err := io.ReadFull(s.r, buf[:size]); err != nil {
++			return 0, err
++		}
++		s.stats.BytesIn.Add(uint64(size))
++		s.stats.PacketsIn.Add(1)
++		return int(size), nil
++	}
++}
++
++func (s *Session) readU32() (uint32, error) {
++	if _, err := io.ReadFull(s.r, s.hdr[:4]); err != nil {
++		return 0, err
++	}
++	return binary.BigEndian.Uint32(s.hdr[:4]), nil
++}
++
++// WriteFrames sends a batch of Ethernet frames.
++func (s *Session) WriteFrames(frames ...[]byte) error {
++	s.wmu.Lock()
++	defer s.wmu.Unlock()
++	for len(frames) > 0 {
++		chunk := frames[:min(len(frames), maxBlocksPerTx)]
++		frames = frames[len(chunk):]
++		b := binary.BigEndian.AppendUint32(s.wbuf[:0], uint32(len(chunk)))
++		for _, f := range chunk {
++			if len(f) > MaxFrameSize {
++				return fmt.Errorf("frame too large (%d bytes)", len(f))
++			}
++			b = binary.BigEndian.AppendUint32(b, uint32(len(f)))
++			b = append(b, f...)
++		}
++		s.wbuf = b
++		if err := s.write(b); err != nil {
++			return err
++		}
++		s.stats.PacketsOut.Add(uint64(len(chunk)))
++		s.stats.BytesOut.Add(uint64(len(b) - 4 - 4*len(chunk)))
++	}
++	return nil
++}
++
++func (s *Session) sendKeepAlive() error {
++	size := mrand.IntN(maxKeepAliveSize)
++	b := make([]byte, 8+size)
++	binary.BigEndian.PutUint32(b, keepAliveMagic)
++	binary.BigEndian.PutUint32(b[4:], uint32(size))
++	rand.Read(b[8:])
++	s.wmu.Lock()
++	defer s.wmu.Unlock()
++	return s.write(b)
++}
++
++func (s *Session) write(data []byte) error {
++	_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
++	defer s.conn.SetWriteDeadline(time.Time{})
++	_, err := s.conn.Write(data)
++	return err
++}
++
++// Send keepalives at random intervals between timeout/5 and timeout/2.
++func (s *Session) keepAliveLoop() {
++	t := s.Welcome.Timeout
++	for {
++		d := max(time.Duration(mrand.Int64N(int64(t/2))), t/5)
++		select {
++		case <-s.closing:
++			return
++		case <-time.After(d):
++		}
++		if err := s.sendKeepAlive(); err != nil {
++			s.Close()
++			return
++		}
++	}
++}
++
++// RemoteAddr returns the TCP peer.
++func (s *Session) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
++
++// Close disconnects the session.
++func (s *Session) Close() error {
++	var err error
++	s.once.Do(func() {
++		close(s.closing)
++		err = s.conn.Close()
++	})
++	return err
++}
+diff --git a/protocol/softether/internal/proto/sha0.go b/protocol/softether/internal/proto/sha0.go
+new file mode 100644
+index 0000000..b3ff22a
+--- /dev/null
++++ b/protocol/softether/internal/proto/sha0.go
+@@ -0,0 +1,61 @@
++// Adapted from secon, copyright 2026 mikuta0407. See ../NOTICE.
++
++package proto
++
++import (
++	"encoding/binary"
++	"math/bits"
++)
++
++// SHA0Size is the SHA-0 digest length in bytes.
++const SHA0Size = 20
++
++// SHA0 computes the password digest specified by SoftEther.
++// SHA-0 omits SHA-1's one-bit rotation in the message schedule.
++func SHA0(data []byte) [SHA0Size]byte {
++	h := [5]uint32{0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0}
++
++	msg := append([]byte(nil), data...)
++	msg = append(msg, 0x80)
++	for len(msg)%64 != 56 {
++		msg = append(msg, 0)
++	}
++	msg = binary.BigEndian.AppendUint64(msg, uint64(len(data))*8)
++
++	var w [80]uint32
++	for off := 0; off < len(msg); off += 64 {
++		for i := 0; i < 16; i++ {
++			w[i] = binary.BigEndian.Uint32(msg[off+i*4:])
++		}
++		for i := 16; i < 80; i++ {
++			w[i] = w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16]
++		}
++		a, b, c, d, e := h[0], h[1], h[2], h[3], h[4]
++		for i := 0; i < 80; i++ {
++			var f, k uint32
++			switch {
++			case i < 20:
++				f, k = (b&c)|(^b&d), 0x5A827999
++			case i < 40:
++				f, k = b^c^d, 0x6ED9EBA1
++			case i < 60:
++				f, k = (b&c)|(b&d)|(c&d), 0x8F1BBCDC
++			default:
++				f, k = b^c^d, 0xCA62C1D6
++			}
++			t := bits.RotateLeft32(a, 5) + f + e + k + w[i]
++			a, b, c, d, e = t, a, bits.RotateLeft32(b, 30), c, d
++		}
++		h[0] += a
++		h[1] += b
++		h[2] += c
++		h[3] += d
++		h[4] += e
++	}
++
++	var out [SHA0Size]byte
++	for i, v := range h {
++		binary.BigEndian.PutUint32(out[i*4:], v)
++	}
++	return out
++}
+diff --git a/protocol/softether/internal/usernet/usernet.go b/protocol/softether/internal/usernet/usernet.go
+new file mode 100644
+index 0000000..ac6ff76
+--- /dev/null
++++ b/protocol/softether/internal/usernet/usernet.go
+@@ -0,0 +1,344 @@
++// Adapted from secon, copyright 2026 mikuta0407. See ../NOTICE.
++
++// Package usernet provides a userspace Ethernet interface for SoftEther.
++package usernet
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/buffer"
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
++	"github.com/sagernet/gvisor/pkg/tcpip/header"
++	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
++	"github.com/sagernet/gvisor/pkg/tcpip/link/ethernet"
++	"github.com/sagernet/gvisor/pkg/tcpip/network/arp"
++	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
++	"github.com/sagernet/gvisor/pkg/tcpip/stack"
++	"github.com/sagernet/gvisor/pkg/tcpip/transport/icmp"
++	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
++	"github.com/sagernet/gvisor/pkg/tcpip/transport/udp"
++
++	"github.com/sagernet/sing-box/protocol/softether/internal/l2"
++)
++
++const (
++	nicID      = 1
++	defaultMTU = 1500
++	maxFrame   = 1600
++	txBatch    = 64
++)
++
++// FrameConn is the native SoftEther session frame interface.
++type FrameConn interface {
++	ReadFrame([]byte) (int, error)
++	WriteFrames(...[]byte) error
++	Close() error
++}
++
++// Config configures a userspace Ethernet interface and its DHCP client.
++type Config struct {
++	MAC  net.HardwareAddr
++	Logf func(format string, args ...any)
++}
++
++// Net manages a gVisor IP stack over an Ethernet session.
++type Net struct {
++	conn FrameConn
++	cfg  Config
++	st   *stack.Stack
++	ch   *channel.Endpoint
++	dhcp *l2.DHCPClient
++
++	lease    atomic.Pointer[l2.Lease]
++	resolver *net.Resolver
++
++	ctx       context.Context
++	cancel    context.CancelFunc
++	wg        sync.WaitGroup
++	closeOnce sync.Once
++	errMu     sync.Mutex
++	err       error
++}
++
++// Start brings up the stack and waits for DHCP configuration.
++func Start(ctx context.Context, conn FrameConn, cfg Config) (*Net, error) {
++	n := &Net{conn: conn, cfg: cfg}
++	n.ctx, n.cancel = context.WithCancel(context.Background())
++
++	n.st = stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4},
++	})
++	sack := tcpip.TCPSACKEnabled(true)
++	n.st.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
++
++	n.ch = channel.New(512, defaultMTU, tcpip.LinkAddress(cfg.MAC))
++	if err := n.st.CreateNIC(nicID, ethernet.New(n.ch)); err != nil {
++		n.Close()
++		return nil, fmt.Errorf("create nic: %s", err)
++	}
++
++	n.dhcp = l2.NewDHCPClient(cfg.MAC, "", func(f []byte) error { return conn.WriteFrames(f) })
++
++	n.wg.Add(2)
++	go n.rxLoop()
++	go n.txLoop()
++
++	n.resolver = &net.Resolver{PreferGo: true, Dial: n.dialDNS}
++	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	stop := context.AfterFunc(n.ctx, cancel)
++	defer cancel()
++	defer stop()
++	lease, err := n.dhcp.Acquire(actx)
++	if err != nil {
++		n.Close()
++		if cause := n.Err(); cause != nil {
++			return nil, cause
++		}
++		return nil, err
++	}
++	if err := n.apply(lease); err != nil {
++		n.Close()
++		return nil, err
++	}
++
++	n.wg.Add(1)
++	go n.renewLoop()
++	go func() {
++		<-n.Done()
++		_ = n.Close()
++	}()
++	return n, nil
++}
++
++// The receive loop passes frames to DHCP or the IP stack.
++func (n *Net) rxLoop() {
++	defer n.wg.Done()
++	buf := make([]byte, maxFrame)
++	for {
++		size, err := n.conn.ReadFrame(buf)
++		if err != nil {
++			n.fail(fmt.Errorf("vpn session: %w", err))
++			return
++		}
++		f := buf[:size]
++		if n.dhcp.HandleFrame(f) {
++			continue
++		}
++		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(f)})
++		n.ch.InjectInbound(0, pkt) // The Ethernet endpoint reads the protocol from the header.
++		pkt.DecRef()
++	}
++}
++
++// The transmit loop sends Ethernet frames to the session.
++func (n *Net) txLoop() {
++	defer n.wg.Done()
++	frames := make([][]byte, 0, txBatch)
++	for {
++		pkt := n.ch.ReadContext(n.ctx)
++		if pkt == nil {
++			return
++		}
++		frames = append(frames[:0], toBytes(pkt))
++		for len(frames) < txBatch {
++			p := n.ch.Read()
++			if p == nil {
++				break
++			}
++			frames = append(frames, toBytes(p))
++		}
++		if err := n.conn.WriteFrames(frames...); err != nil {
++			n.fail(fmt.Errorf("vpn session: %w", err))
++			return
++		}
++	}
++}
++
++func toBytes(pkt *stack.PacketBuffer) []byte {
++	defer pkt.DecRef()
++	b := pkt.ToBuffer()
++	defer b.Release()
++	return b.Flatten()
++}
++
++func (n *Net) renewLoop() {
++	defer n.wg.Done()
++	for {
++		l := n.lease.Load()
++		if !l.Renewable() {
++			return // Zero-duration leases do not expire.
++		}
++		select {
++		case <-n.ctx.Done():
++			return
++		case <-time.After(time.Until(l.RenewAt())):
++		}
++		// Retry from the renewal time until the lease expires.
++		ctx, cancel := context.WithDeadline(n.ctx, l.Expires())
++		nl, err := n.dhcp.Renew(ctx, l)
++		cancel()
++		if err != nil {
++			if n.ctx.Err() != nil {
++				return
++			}
++			n.cfg.Logf("dhcp renew failed: %v; reacquiring", err)
++			actx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
++			nl, err = n.dhcp.Acquire(actx)
++			cancel()
++			if err != nil {
++				n.fail(fmt.Errorf("dhcp: lease expired: %w", err))
++				return
++			}
++		}
++		if err := n.apply(nl); err != nil {
++			n.fail(err)
++			return
++		}
++	}
++}
++
++// Apply the current DHCP lease to the IP stack.
++func (n *Net) apply(l *l2.Lease) error {
++	old := n.lease.Swap(l)
++	if old != nil && old.IP != l.IP {
++		n.st.RemoveAddress(nicID, tcpip.AddrFrom4(old.IP.Addr().As4()))
++	}
++	if old == nil || old.IP != l.IP {
++		addr := tcpip.ProtocolAddress{
++			Protocol: ipv4.ProtocolNumber,
++			AddressWithPrefix: tcpip.AddressWithPrefix{
++				Address:   tcpip.AddrFrom4(l.IP.Addr().As4()),
++				PrefixLen: l.IP.Bits(),
++			},
++		}
++		if err := n.st.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
++			return fmt.Errorf("add address: %s", err)
++		}
++	}
++	if l.MTU >= 576 && l.MTU <= defaultMTU {
++		n.ch.SetMTU(uint32(l.MTU))
++	}
++	subnet, _ := tcpip.NewSubnet(tcpip.AddrFrom4(l.IP.Masked().Addr().As4()), tcpip.MaskFromBytes(net.CIDRMask(l.IP.Bits(), 32)))
++	routes := []tcpip.Route{{Destination: subnet, NIC: nicID}}
++	if l.Router.IsValid() {
++		routes = append(routes, tcpip.Route{Destination: header.IPv4EmptySubnet, Gateway: tcpip.AddrFrom4(l.Router.As4()), NIC: nicID})
++	}
++	n.st.SetRouteTable(routes)
++	n.cfg.Logf("SoftEther DHCP assigned %s, gateway %s, DNS %v, lease %s", l.IP, l.Router, l.DNS, l.LeaseTime)
++	return nil
++}
++
++// Lease returns the latest DHCP lease.
++func (n *Net) Lease() *l2.Lease { return n.lease.Load() }
++
++// Done closes when the session ends.
++func (n *Net) Done() <-chan struct{} { return n.ctx.Done() }
++
++// Err returns the error that ended the session.
++func (n *Net) Err() error {
++	n.errMu.Lock()
++	defer n.errMu.Unlock()
++	return n.err
++}
++
++func (n *Net) fail(err error) {
++	n.errMu.Lock()
++	if n.err == nil && n.ctx.Err() == nil {
++		n.err = err
++	}
++	n.errMu.Unlock()
++	n.cancel()
++	n.conn.Close()
++}
++
++// Close releases the DHCP lease and then stops the packet pumps and stack.
++func (n *Net) Close() error {
++	n.closeOnce.Do(func() {
++		if l := n.lease.Load(); l != nil && n.ctx.Err() == nil {
++			n.dhcp.Release(l)
++		}
++		n.cancel()
++		_ = n.conn.Close()
++		n.wg.Wait()
++		n.ch.Close()
++		n.st.Close()
++	})
++	return nil
++}
++
++// ListenPacket opens a datagram socket with no fixed remote endpoint.
++func (n *Net) ListenPacket() (net.PacketConn, error) {
++	if n.ctx.Err() != nil {
++		return nil, net.ErrClosed
++	}
++	return gonet.DialUDP(n.st, &tcpip.FullAddress{NIC: nicID}, nil, ipv4.ProtocolNumber)
++}
++
++// DialContext dials TCP or UDP. DHCP supplies the DNS server.
++func (n *Net) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	if n.ctx.Err() != nil {
++		return nil, net.ErrClosed
++	}
++	host, portStr, err := net.SplitHostPort(address)
++	if err != nil {
++		return nil, err
++	}
++	port, err := strconv.ParseUint(portStr, 10, 16)
++	if err != nil {
++		return nil, fmt.Errorf("invalid port %q", portStr)
++	}
++	ip, err := n.LookupIP(ctx, host)
++	if err != nil {
++		return nil, err
++	}
++	fa := tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFrom4(ip.As4()), Port: uint16(port)}
++	switch network {
++	case "tcp", "tcp4":
++		return gonet.DialContextTCP(ctx, n.st, fa, ipv4.ProtocolNumber)
++	case "udp", "udp4":
++		return gonet.DialUDP(n.st, nil, &fa, ipv4.ProtocolNumber)
++	default:
++		return nil, fmt.Errorf("unsupported network %q", network)
++	}
++}
++
++// LookupIP resolves an IPv4 address using the DHCP DNS server.
++func (n *Net) LookupIP(ctx context.Context, host string) (netip.Addr, error) {
++	if ip, err := netip.ParseAddr(host); err == nil {
++		if !ip.Unmap().Is4() {
++			return netip.Addr{}, errors.New("SoftEther supports only IPv4 tunnel traffic")
++		}
++		return ip.Unmap(), nil
++	}
++	ips, err := n.resolver.LookupNetIP(ctx, "ip4", host)
++	if err != nil {
++		return netip.Addr{}, err
++	}
++	if len(ips) == 0 {
++		return netip.Addr{}, errors.New("no IPv4 address returned")
++	}
++	return ips[0], nil
++}
++
++// Use the userspace stack to send queries to the DHCP DNS server.
++func (n *Net) dialDNS(ctx context.Context, network, _ string) (net.Conn, error) {
++	l := n.lease.Load()
++	if l == nil || len(l.DNS) == 0 {
++		return nil, errors.New("no DNS server from DHCP")
++	}
++	fa := tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFrom4(l.DNS[0].As4()), Port: 53}
++	if network == "tcp" || network == "tcp4" {
++		return gonet.DialContextTCP(ctx, n.st, fa, ipv4.ProtocolNumber)
++	}
++	return gonet.DialUDP(n.st, nil, &fa, ipv4.ProtocolNumber)
++}
+diff --git a/protocol/softether/outbound.go b/protocol/softether/outbound.go
+new file mode 100644
+index 0000000..d6b86b5
+--- /dev/null
++++ b/protocol/softether/outbound.go
+@@ -0,0 +1,202 @@
++//go:build with_gvisor
++
++package softether
++
++import (
++	"context"
++	"crypto/rand"
++	"errors"
++	"fmt"
++	"net"
++	"strings"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/common/dialer"
++	"github.com/sagernet/sing-box/common/iponly"
++	"github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/protocol/softether/internal/proto"
++	"github.com/sagernet/sing-box/protocol/softether/internal/usernet"
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++const outboundType = "softether"
++
++func RegisterOutbound(registry *outbound.Registry) {
++	outbound.Register[option.SoftEtherOutboundOptions](registry, outboundType, NewOutbound)
++}
++
++var _ adapter.InterfaceUpdateListener = (*Outbound)(nil)
++
++type Outbound struct {
++	outbound.Adapter
++	logger      log.ContextLogger
++	transport   tls.Dialer
++	server      M.Socksaddr
++	login       proto.LoginConfig
++	mac         net.HardwareAddr
++	ctx         context.Context
++	cancel      context.CancelFunc
++	sessionGate chan struct{}
++	session     *usernet.Net
++}
++
++func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.SoftEtherOutboundOptions) (adapter.Outbound, error) {
++	server := options.ServerOptions.Build()
++	if !server.IsValid() {
++		return nil, errors.New("SoftEther server is required")
++	}
++	if server.Port == 0 {
++		server.Port = 443
++	}
++	if strings.TrimSpace(options.Hub) == "" || strings.TrimSpace(options.Username) == "" || options.Password == "" {
++		return nil, errors.New("SoftEther hub, username, and password are required")
++	}
++	tlsOptions := option.OutboundTLSOptions{Enabled: true, MinVersion: "1.2"}
++	if options.TLS != nil {
++		if options.TLS.Enabled != nil && !*options.TLS.Enabled {
++			return nil, errors.New("SoftEther requires TLS")
++		}
++		tlsOptions.ServerName = options.TLS.ServerName
++		tlsOptions.Certificate = options.TLS.Certificate
++	}
++	tlsConfig, err := tls.NewSTDClient(ctx, logger, server.AddrString(), tlsOptions)
++	if err != nil {
++		return nil, err
++	}
++	upstream, err := dialer.New(ctx, options.DialerOptions, server.IsDomain())
++	if err != nil {
++		return nil, err
++	}
++	mac := make(net.HardwareAddr, 6)
++	if _, err := rand.Read(mac); err != nil {
++		return nil, fmt.Errorf("create SoftEther MAC: %w", err)
++	}
++	mac[0] = (mac[0] & 0xfe) | 0x02 // Locally administered unicast.
++	ctx, cancel := context.WithCancel(ctx)
++	return &Outbound{
++		Adapter:     outbound.NewAdapterWithDialerOptions(outboundType, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
++		logger:      logger,
++		transport:   tls.NewDialer(upstream, tlsConfig),
++		server:      server,
++		login:       proto.LoginConfig{Hub: options.Hub, Username: options.Username, Password: options.Password, AuthType: proto.AuthPassword},
++		mac:         mac,
++		ctx:         ctx,
++		cancel:      cancel,
++		sessionGate: make(chan struct{}, 1),
++	}, nil
++}
++
++func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	tunnel, err := o.connect(ctx)
++	if err != nil {
++		return nil, err
++	}
++	return tunnel.DialContext(ctx, N.NetworkName(network), destination.String())
++}
++
++func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	tunnel, err := o.connect(ctx)
++	if err != nil {
++		return nil, err
++	}
++	if destination.IsIPv6() {
++		return nil, errors.New("SoftEther supports only IPv4 tunnel traffic")
++	}
++	origin := destination
++	if destination.IsDomain() {
++		address, err := tunnel.LookupIP(ctx, destination.Fqdn)
++		if err != nil {
++			return nil, err
++		}
++		origin = M.SocksaddrFrom(address, destination.Port)
++	}
++	conn, err := tunnel.ListenPacket()
++	if err != nil {
++		return nil, err
++	}
++	packetConn := iponly.NewPacketConn(o.logger, conn)
++	if origin != destination {
++		return bufio.NewNATPacketConn(packetConn, origin, destination), nil
++	}
++	return packetConn, nil
++}
++
++func (o *Outbound) connect(ctx context.Context) (*usernet.Net, error) {
++	select {
++	case o.sessionGate <- struct{}{}:
++		defer func() { <-o.sessionGate }()
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case <-o.ctx.Done():
++		return nil, net.ErrClosed
++	}
++	if o.ctx.Err() != nil {
++		return nil, net.ErrClosed
++	}
++	if o.session != nil {
++		select {
++		case <-o.session.Done():
++			_ = o.session.Close()
++			o.session = nil
++		default:
++			return o.session, nil
++		}
++	}
++	// TCP/TLS, the native login, and DHCP share the overall setup bound.
++	setup, cancel := context.WithTimeout(adapter.ContextForMultiplexSession(ctx), 45*time.Second)
++	stop := context.AfterFunc(o.ctx, cancel)
++	defer cancel()
++	defer stop()
++	conn, err := o.transport.DialTLSContext(setup, o.server)
++	if err != nil {
++		return nil, fmt.Errorf("SoftEther TLS: %w", err)
++	}
++	session, _, err := proto.Handshake(setup, conn, o.login)
++	if err != nil {
++		_ = conn.Close()
++		return nil, fmt.Errorf("SoftEther native login: %w", err)
++	}
++	tunnel, err := usernet.Start(setup, session, usernet.Config{
++		MAC:  o.mac,
++		Logf: func(format string, args ...any) { o.logger.Debug(fmt.Sprintf(format, args...)) },
++	})
++	if err != nil {
++		_ = session.Close()
++		return nil, fmt.Errorf("SoftEther tunnel network: %w", err)
++	}
++	o.session = tunnel
++	return tunnel, nil
++}
++
++func (o *Outbound) InterfaceUpdated(ctx context.Context) {
++	select {
++	case o.sessionGate <- struct{}{}:
++		defer func() { <-o.sessionGate }()
++	case <-ctx.Done():
++		return
++	case <-o.ctx.Done():
++		return
++	}
++	if o.session != nil {
++		_ = o.session.Close()
++		o.session = nil
++	}
++}
++
++func (o *Outbound) Close() error {
++	o.cancel()
++	o.sessionGate <- struct{}{}
++	defer func() { <-o.sessionGate }()
++	if o.session == nil {
++		return nil
++	}
++	err := o.session.Close()
++	o.session = nil
++	return err
++}

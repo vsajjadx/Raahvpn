@@ -1,0 +1,662 @@
+diff --git a/common/urltest/urltest.go b/common/urltest/urltest.go
+index 26efe39..ba82f77 100644
+--- a/common/urltest/urltest.go
++++ b/common/urltest/urltest.go
+@@ -96,6 +96,13 @@ func URLTest(ctx context.Context, link string, detour N.Dialer) (uint16, error)
+ }
+ 
+ func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err error) {
++	operation := "REQUEST"
++	defer func() {
++		if err != nil {
++			err = &TestError{Operation: operation, Err: err}
++		}
++	}()
++
+ 	if link == "" {
+ 		link = "https://www.gstatic.com/generate_204"
+ 	}
+@@ -114,12 +121,14 @@ func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
+ 		}
+ 	}
+ 
++	operation = "OUTBOUND"
+ 	start := time.Now()
+ 	instance, err := detour.DialContext(ctx, "tcp", M.ParseSocksaddrHostPortStr(hostname, port))
+ 	if err != nil {
+ 		return
+ 	}
+ 	defer instance.Close()
++	operation = "HTTPS"
+ 	if N.NeedHandshakeForWrite(instance) {
+ 		start = time.Now()
+ 	}
+diff --git a/experimental/clashapi/proxies.go b/experimental/clashapi/proxies.go
+index fd8a6e2..3dd0811 100644
+--- a/experimental/clashapi/proxies.go
++++ b/experimental/clashapi/proxies.go
+@@ -227,7 +227,7 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request)
+ 		}
+ 
+ 		proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
+-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
++		ctx, cancel := context.WithTimeout(server.ctx, time.Millisecond*time.Duration(timeout))
+ 		defer cancel()
+ 
+ 		delay, err := urltest.URLTest(ctx, url, proxy)
+@@ -255,13 +255,13 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request)
+ 
+ 		if ctx.Err() != nil {
+ 			render.Status(r, http.StatusGatewayTimeout)
+-			render.JSON(w, r, ErrRequestTimeout)
++			render.JSON(w, r, render.M{"message": "The delay test timed out", "code": safeDelayErrorCode(err)})
+ 			return
+ 		}
+ 
+ 		if err != nil || delay == 0 {
+ 			render.Status(r, http.StatusServiceUnavailable)
+-			render.JSON(w, r, newError("An error occurred in the delay test"))
++			render.JSON(w, r, render.M{"message": "An error occurred in the delay test", "code": safeDelayErrorCode(err)})
+ 			return
+ 		}
+ 
+diff --git a/common/urltest/error.go b/common/urltest/error.go
+new file mode 100644
+--- /dev/null
++++ b/common/urltest/error.go
+@@ -0,0 +1,11 @@
++package urltest
++
++// TestError identifies which boundary failed without changing the underlying
++// error type. Callers can classify it without returning server details.
++type TestError struct {
++	Operation string
++	Err       error
++}
++
++func (e *TestError) Error() string { return e.Err.Error() }
++func (e *TestError) Unwrap() error { return e.Err }
+diff --git a/experimental/clashapi/raah_delay_error.go b/experimental/clashapi/raah_delay_error.go
+new file mode 100644
+--- /dev/null
++++ b/experimental/clashapi/raah_delay_error.go
+@@ -0,0 +1,58 @@
++package clashapi
++
++import (
++	"context"
++	"crypto/x509"
++	"errors"
++	"io"
++	"net"
++	"strings"
++	"syscall"
++
++	"github.com/sagernet/sing-box/common/urltest"
++)
++
++// Only bounded, fixed codes leave this classifier. Raw errors can contain
++// endpoints, credentials or certificate identities and must not reach the UI.
++func safeDelayErrorCode(err error) string {
++	if err == nil {
++		return "RD-DELAY-ZERO"
++	}
++	operation := "TEST"
++	var testError *urltest.TestError
++	if errors.As(err, &testError) {
++		switch testError.Operation {
++		case "REQUEST", "OUTBOUND", "HTTPS":
++			operation = testError.Operation
++		}
++	}
++	reason := "ERROR"
++	var dnsError *net.DNSError
++	var unknownAuthority x509.UnknownAuthorityError
++	var invalidCertificate x509.CertificateInvalidError
++	var hostname x509.HostnameError
++	var networkError net.Error
++	switch {
++	case errors.As(err, &dnsError):
++		reason = "DNS"
++	case errors.As(err, &unknownAuthority), errors.As(err, &invalidCertificate), errors.As(err, &hostname):
++		reason = "CERTIFICATE"
++	case errors.Is(err, syscall.ECONNREFUSED):
++		reason = "REFUSED"
++	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
++		reason = "NETWORK"
++	case errors.Is(err, syscall.ECONNRESET):
++		reason = "RESET"
++	case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
++		reason = "PERMISSION"
++	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &networkError) && networkError.Timeout():
++		reason = "TIMEOUT"
++	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
++		reason = "CLOSED"
++	case strings.Contains(strings.ToLower(err.Error()), "reality verification failed"):
++		reason = "REALITY"
++	case strings.Contains(strings.ToLower(err.Error()), "tls:"):
++		reason = "TLS"
++	}
++	return "RD-" + operation + "-" + reason
++}
+diff --git a/experimental/clashapi/raah_delay_error_test.go b/experimental/clashapi/raah_delay_error_test.go
+new file mode 100644
+--- /dev/null
++++ b/experimental/clashapi/raah_delay_error_test.go
+@@ -0,0 +1,34 @@
++package clashapi
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"testing"
++
++	"github.com/sagernet/sing-box/common/urltest"
++)
++
++func TestRaahSafeDelayCodes(t *testing.T) {
++	for _, c := range []struct {
++		err  error
++		want string
++	}{
++		{&net.DNSError{Err: "private credential", Name: "secret.host"}, "RD-OUTBOUND-DNS"},
++		{context.DeadlineExceeded, "RD-OUTBOUND-TIMEOUT"},
++		{io.EOF, "RD-OUTBOUND-CLOSED"},
++		{errors.New("reality verification failed"), "RD-OUTBOUND-REALITY"},
++		{errors.New("secret UUID or URI"), "RD-OUTBOUND-ERROR"},
++	} {
++		if got := safeDelayErrorCode(&urltest.TestError{Operation: "OUTBOUND", Err: c.err}); got != c.want {
++			t.Fatalf("got %s want %s", got, c.want)
++		}
++	}
++	if got := safeDelayErrorCode(&urltest.TestError{Operation: "private-name", Err: io.EOF}); got != "RD-TEST-CLOSED" {
++		t.Fatalf("untrusted operation leaked: %s", got)
++	}
++	if got := safeDelayErrorCode(nil); got != "RD-DELAY-ZERO" {
++		t.Fatalf("zero delay category missing: %s", got)
++	}
++}
+diff --git a/experimental/clashapi/raah_certificate_context_test.go b/experimental/clashapi/raah_certificate_context_test.go
+new file mode 100644
+--- /dev/null
++++ b/experimental/clashapi/raah_certificate_context_test.go
+@@ -0,0 +1,91 @@
++package clashapi
++
++import (
++	"context"
++	"crypto/x509"
++	"encoding/json"
++	"fmt"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/urltest"
++	M "github.com/sagernet/sing/common/metadata"
++	"github.com/sagernet/sing/service"
++)
++
++type raahTestStore struct {
++	adapter.CertificateStore
++	pool *x509.CertPool
++}
++
++func (s raahTestStore) Pool() *x509.CertPool { return s.pool }
++
++type raahTestOutbound struct{ adapter.Outbound }
++
++func (o raahTestOutbound) Tag() string { return "fixture" }
++func (o raahTestOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	time.Sleep(3 * time.Millisecond)
++	return (&net.Dialer{}).DialContext(ctx, network, destination.String())
++}
++
++type raahTestManager struct{ adapter.OutboundManager }
++
++func (m raahTestManager) Outbounds() []adapter.Outbound { return nil }
++
++func TestRaahDelayUsesConfiguredTrustStore(t *testing.T) {
++	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
++	defer tlsServer.Close()
++	pool := x509.NewCertPool()
++	pool.AddCert(tlsServer.Certificate())
++	ctx := service.ContextWith[adapter.CertificateStore](context.Background(), raahTestStore{pool: pool})
++	s := &Server{ctx: ctx, outbound: raahTestManager{}, urlTestHistory: urltest.NewHistoryStorage()}
++	request := httptest.NewRequest(http.MethodGet, "/proxies/fixture/delay?timeout=5000&url="+url.QueryEscape(tlsServer.URL), nil)
++	request = request.WithContext(context.WithValue(request.Context(), CtxKeyProxy, raahTestOutbound{}))
++	response := httptest.NewRecorder()
++	getProxyDelay(s)(response, request)
++	if response.Code != http.StatusOK {
++		t.Fatalf("configured private CA must be used by delay request: status %d body %s", response.Code, response.Body.String())
++	}
++
++	// An unrelated CA must still fail: retaining context must never disable TLS verification.
++	s.ctx = service.ContextWith[adapter.CertificateStore](context.Background(), raahTestStore{pool: x509.NewCertPool()})
++	response = httptest.NewRecorder()
++	getProxyDelay(s)(response, request)
++	if response.Code != http.StatusServiceUnavailable {
++		t.Fatalf("untrusted TLS certificate must fail: status %d", response.Code)
++	}
++	if !strings.Contains(response.Body.String(), "RD-HTTPS-CERTIFICATE") {
++		t.Fatalf("certificate cause missing: %s", response.Body.String())
++	}
++
++}
++
++type raahFailingOutbound struct{ raahTestOutbound }
++
++func (o raahFailingOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	return nil, fmt.Errorf("private-server.example secret-credential: %w", syscall.ECONNREFUSED)
++}
++func TestRaahDelayReportsSafeOperationCode(t *testing.T) {
++	s := &Server{ctx: context.Background(), outbound: raahTestManager{}, urlTestHistory: urltest.NewHistoryStorage()}
++	request := httptest.NewRequest(http.MethodGet, "/proxies/fixture/delay?timeout=5000", nil)
++	request = request.WithContext(context.WithValue(request.Context(), CtxKeyProxy, raahFailingOutbound{}))
++	response := httptest.NewRecorder()
++	getProxyDelay(s)(response, request)
++	var body map[string]any
++	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
++		t.Fatal(err)
++	}
++	if body["code"] != "RD-OUTBOUND-REFUSED" {
++		t.Fatalf("expected operation-specific refusal code, got %s", response.Body.String())
++	}
++	if strings.Contains(response.Body.String(), "private-server") || strings.Contains(response.Body.String(), "secret-credential") {
++		t.Fatal("raw connection details leaked")
++	}
++}
+diff --git a/common/tls/reality_client.go b/common/tls/reality_client.go
+index be4806f..4d49134 100644
+--- a/common/tls/reality_client.go
++++ b/common/tls/reality_client.go
+@@ -30,7 +30,6 @@ import (
+ 	"github.com/sagernet/sing-box/adapter"
+ 	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/option"
+-	"github.com/sagernet/sing/common"
+ 	"github.com/sagernet/sing/common/debug"
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	"github.com/sagernet/sing/common/logger"
+@@ -146,22 +145,8 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	for _, extension := range uConn.Extensions {
+-		if ce, ok := extension.(*utls.SupportedCurvesExtension); ok {
+-			ce.Curves = common.Filter(ce.Curves, func(curveID utls.CurveID) bool {
+-				return curveID != utls.X25519MLKEM768
+-			})
+-		}
+-		if ks, ok := extension.(*utls.KeyShareExtension); ok {
+-			ks.KeyShares = common.Filter(ks.KeyShares, func(share utls.KeyShare) bool {
+-				return share.Group != utls.X25519MLKEM768
+-			})
+-		}
+-	}
+-	err = uConn.BuildHandshakeState()
+-	if err != nil {
+-		return nil, err
+-	}
++	// Preserve the fingerprint's TLS 1.3 key shares. Current Xray Reality
++	// servers reject ClientHello messages without an X25519MLKEM768 share.
+ 
+ 	if len(uConfig.NextProtos) > 0 {
+ 		for _, extension := range uConn.Extensions {
+@@ -201,6 +186,9 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
+ 		return nil, E.New("nil KeyShareKeys")
+ 	}
+ 	ecdheKey := keyShareKeys.Ecdhe
++	if ecdheKey == nil {
++		ecdheKey = keyShareKeys.MlkemEcdhe
++	}
+ 	if ecdheKey == nil {
+ 		return nil, E.New("nil ecdheKey")
+ 	}
+diff --git a/experimental/clashapi/proxies.go b/experimental/clashapi/proxies.go
+--- a/experimental/clashapi/proxies.go
++++ b/experimental/clashapi/proxies.go
+@@ -29,6 +29,7 @@
+ 		r.Use(parseProxyName, findProxyByName(server))
+ 		r.Get("/", getProxy(server))
+ 		r.Get("/delay", getProxyDelay(server))
++		r.Get("/raah-location", getRaahLocation(server))
+ 		r.Put("/", updateProxy)
+ 	})
+ 	return r
+diff --git a/experimental/clashapi/raah_location.go b/experimental/clashapi/raah_location.go
+new file mode 100644
+--- /dev/null
++++ b/experimental/clashapi/raah_location.go
+@@ -0,0 +1,123 @@
++package clashapi
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"strings"
++	"time"
++
++	"github.com/go-chi/render"
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/common/ntp"
++)
++
++const raahLocationURL = "https://www.cloudflare.com/cdn-cgi/trace"
++const raahLocationTimeout = 6 * time.Second
++
++// ISO 3166-1 alpha-2 countries/territories, plus Cloudflare's Kosovo code.
++const raahCountryCodes = " AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW "
++
++func raahLocationOutbound(proxy adapter.Outbound) (adapter.Outbound, bool) {
++	seen := make(map[string]bool)
++	for proxy != nil && len(seen) < 64 {
++		tag := proxy.Tag()
++		if seen[tag] {
++			return nil, false
++		}
++		seen[tag] = true
++		switch proxy.Type() {
++		case C.TypeDirect, C.TypeBlock, C.TypeDNS:
++			return nil, false
++		}
++		group, ok := proxy.(adapter.OutboundGroup)
++		if !ok {
++			return proxy, true
++		}
++		// Resolve once and dial the selected leaf itself. A selector change cannot
++		// turn a validated proxy lookup into a direct-network request mid-test.
++		proxy = group.Selected(N.NetworkTCP)
++	}
++	return nil, false
++}
++
++func getRaahLocation(server *Server) func(http.ResponseWriter, *http.Request) {
++	return func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Cache-Control", "no-store")
++		proxy, _ := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
++		target, valid := raahLocationOutbound(proxy)
++		if !valid {
++			render.Status(r, http.StatusBadRequest)
++			render.JSON(w, r, render.M{"code": "LOCATION_UNAVAILABLE", "message": "Location requires a proxy outbound."})
++			return
++		}
++		ctx, cancel := context.WithTimeout(server.ctx, raahLocationTimeout)
++		defer cancel()
++		stop := context.AfterFunc(r.Context(), cancel)
++		defer stop()
++		country, err := raahLookupCountry(ctx, target)
++		if err != nil {
++			render.Status(r, http.StatusServiceUnavailable)
++			render.JSON(w, r, render.M{"code": "LOCATION_UNAVAILABLE", "message": "The connected country could not be verified."})
++			return
++		}
++		// Never return the trace's address, request headers or other provider data.
++		render.JSON(w, r, render.M{"countryCode": country})
++	}
++}
++
++func raahLookupCountry(ctx context.Context, proxy adapter.Outbound) (string, error) {
++	transport := &http.Transport{
++		Proxy:                  nil,
++		DisableCompression:     true,
++		MaxResponseHeaderBytes: 16 * 1024,
++		ResponseHeaderTimeout:  raahLocationTimeout,
++		TLSHandshakeTimeout:    raahLocationTimeout,
++		TLSClientConfig:        &tls.Config{RootCAs: adapter.RootPoolFromContext(ctx), Time: ntp.TimeFuncFromContext(ctx)},
++		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
++			if network != "tcp" || address != "www.cloudflare.com:443" {
++				return nil, errors.New("invalid location destination")
++			}
++			return proxy.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("www.cloudflare.com", 443))
++		},
++	}
++	defer transport.CloseIdleConnections()
++	client := &http.Client{Transport: transport, Timeout: raahLocationTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++	request, err := http.NewRequestWithContext(ctx, http.MethodGet, raahLocationURL, nil)
++	if err != nil {
++		return "", err
++	}
++	response, err := client.Do(request)
++	if err != nil {
++		return "", err
++	}
++	defer response.Body.Close()
++	if response.StatusCode != http.StatusOK {
++		return "", errors.New("location response unavailable")
++	}
++	body, err := io.ReadAll(io.LimitReader(response.Body, 4097))
++	if err != nil || len(body) > 4096 {
++		return "", errors.New("invalid location response size")
++	}
++	country := ""
++	for _, line := range strings.Split(string(body), "\n") {
++		if !strings.HasPrefix(line, "loc=") {
++			continue
++		}
++		value := strings.TrimSpace(strings.TrimPrefix(line, "loc="))
++		if country != "" || len(value) != 2 || !strings.Contains(raahCountryCodes, " "+value+" ") {
++			return "", errors.New("invalid location country")
++		}
++		country = value
++	}
++	if country == "" {
++		return "", errors.New("missing location country")
++	}
++	return country, nil
++}
+diff --git a/experimental/clashapi/raah_location_test.go b/experimental/clashapi/raah_location_test.go
+new file mode 100644
+--- /dev/null
++++ b/experimental/clashapi/raah_location_test.go
+@@ -0,0 +1,195 @@
++package clashapi
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/json"
++	"math/big"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++	"github.com/sagernet/sing-box/adapter"
++	M "github.com/sagernet/sing/common/metadata"
++	"github.com/sagernet/sing/service"
++)
++
++type raahLocationTestOutbound struct {
++	adapter.Outbound
++	address string
++	kind    string
++	calls   atomic.Int32
++	fail    bool
++}
++
++func (o *raahLocationTestOutbound) Tag() string  { return "fixture" }
++func (o *raahLocationTestOutbound) Type() string { return o.kind }
++func (o *raahLocationTestOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	o.calls.Add(1)
++	if network != "tcp" || destination.String() != "www.cloudflare.com:443" {
++		return nil, &net.AddrError{Err: "unexpected destination"}
++	}
++	if o.fail {
++		return nil, &net.AddrError{Err: "fixture unavailable"}
++	}
++	return (&net.Dialer{}).DialContext(ctx, network, o.address)
++}
++
++type raahLocationTestManager struct {
++	adapter.OutboundManager
++	proxy adapter.Outbound
++}
++
++func (m raahLocationTestManager) Outbound(tag string) (adapter.Outbound, bool) {
++	return m.proxy, tag == "fixture"
++}
++
++func raahLocationTLSFixture(t *testing.T, handler http.Handler) (*httptest.Server, *x509.CertPool) {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "www.cloudflare.com"}, DNSNames: []string{"www.cloudflare.com"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pool := x509.NewCertPool()
++	pool.AddCert(cert)
++	server := httptest.NewUnstartedServer(handler)
++	server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
++	server.StartTLS()
++	t.Cleanup(server.Close)
++	return server, pool
++}
++
++func raahLocationRequest(proxy adapter.Outbound, pool *x509.CertPool, authorized bool) *httptest.ResponseRecorder {
++	ctx := service.ContextWith[adapter.CertificateStore](context.Background(), raahTestStore{pool: pool})
++	s := &Server{ctx: ctx, outbound: raahLocationTestManager{proxy: proxy}}
++	router := chi.NewRouter()
++	router.Use(authentication("fixture-secret"))
++	router.Mount("/proxies", proxyRouter(s, nil))
++	request := httptest.NewRequest(http.MethodGet, "/proxies/fixture/raah-location", nil)
++	if authorized {
++		request.Header.Set("Authorization", "Bearer fixture-secret")
++	}
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, request)
++	return response
++}
++
++func TestRaahLocationThroughSelectedOutbound(t *testing.T) {
++	var requests atomic.Int32
++	server, pool := raahLocationTLSFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		requests.Add(1)
++		if r.Method != "GET" || r.URL.Path != "/cdn-cgi/trace" {
++			t.Errorf("unexpected fixed request: %s %s", r.Method, r.URL.Path)
++		}
++		_, _ = w.Write([]byte("ip=192.0.2.77\nloc=DE\ncolo=FRA\n"))
++	}))
++	proxy := &raahLocationTestOutbound{address: server.Listener.Addr().String(), kind: "vless"}
++	unauthorized := raahLocationRequest(proxy, pool, false)
++	if unauthorized.Code != http.StatusUnauthorized || proxy.calls.Load() != 0 {
++		t.Fatalf("authentication missing: %d", unauthorized.Code)
++	}
++	response := raahLocationRequest(proxy, pool, true)
++	var body map[string]string
++	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &body) != nil || len(body) != 1 || body["countryCode"] != "DE" {
++		t.Fatalf("location response invalid: %d %s", response.Code, response.Body)
++	}
++	if requests.Load() != 1 || proxy.calls.Load() != 1 {
++		t.Fatal("selected outbound was not used exactly once")
++	}
++	if response.Header().Get("Cache-Control") != "no-store" {
++		t.Fatal("location response must not be cached")
++	}
++}
++
++func TestRaahLocationRejectsInvalidResponsesAndDirect(t *testing.T) {
++	for _, tc := range []struct {
++		name, body string
++		status     int
++	}{
++		{"missing", "ip=192.0.2.77\n", 200}, {"unknown", "loc=XX\n", 200}, {"duplicate", "loc=US\nloc=DE\n", 200},
++		{"malformed", "loc=US-private-data\n", 200}, {"oversized", "loc=US\n" + strings.Repeat("x", 4097), 200},
++		{"redirect", "loc=US\n", 302}, {"http-error", "loc=US\n", 503},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var requests atomic.Int32
++			server, pool := raahLocationTLSFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				requests.Add(1)
++				w.Header().Set("Location", "https://www.cloudflare.com/other")
++				w.WriteHeader(tc.status)
++				_, _ = w.Write([]byte(tc.body))
++			}))
++			proxy := &raahLocationTestOutbound{address: server.Listener.Addr().String(), kind: "vless"}
++			response := raahLocationRequest(proxy, pool, true)
++			if response.Code == 200 || strings.Contains(response.Body.String(), "192.0.2.77") || strings.Contains(response.Body.String(), "private-data") {
++				t.Fatalf("unsafe response accepted/exposed: %d %s", response.Code, response.Body)
++			}
++			if requests.Load() != 1 {
++				t.Fatal("redirect/fallback request was issued")
++			}
++		})
++	}
++	for _, kind := range []string{"direct", "block", "dns"} {
++		proxy := &raahLocationTestOutbound{kind: kind}
++		if response := raahLocationRequest(proxy, x509.NewCertPool(), true); response.Code == 200 || proxy.calls.Load() != 0 {
++			t.Fatalf("non-proxy %s was used", kind)
++		}
++	}
++}
++
++func TestRaahLocationKeepsTLSVerificationAndNoDirectFallback(t *testing.T) {
++	server, pool := raahLocationTLSFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("loc=US\n")) }))
++	proxy := &raahLocationTestOutbound{address: server.Listener.Addr().String(), kind: "vless"}
++	if response := raahLocationRequest(proxy, x509.NewCertPool(), true); response.Code == 200 {
++		t.Fatal("untrusted certificate accepted")
++	}
++	proxy.fail = true
++	before := proxy.calls.Load()
++	if response := raahLocationRequest(proxy, pool, true); response.Code == 200 || proxy.calls.Load()-before != 1 {
++		t.Fatal("outbound failure must not use another connection")
++	}
++}
++
++type raahLocationTestGroup struct {
++	adapter.OutboundGroup
++	selected adapter.Outbound
++}
++
++func (g *raahLocationTestGroup) Type() string                     { return "selector" }
++func (g *raahLocationTestGroup) Tag() string                      { return "selection" }
++func (g *raahLocationTestGroup) Selected(string) adapter.Outbound { return g.selected }
++
++func TestRaahLocationResolvesOnlyProxyLeafAndRejectsCycles(t *testing.T) {
++	server, pool := raahLocationTLSFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("loc=GB\n")) }))
++	proxy := &raahLocationTestOutbound{address: server.Listener.Addr().String(), kind: "vless"}
++	group := &raahLocationTestGroup{selected: proxy}
++	if response := raahLocationRequest(group, pool, true); response.Code != 200 || proxy.calls.Load() != 1 {
++		t.Fatalf("proxy leaf not used: %d", response.Code)
++	}
++	group.selected = &raahLocationTestOutbound{kind: "direct"}
++	if response := raahLocationRequest(group, pool, true); response.Code != http.StatusBadRequest {
++		t.Fatal("direct selection was not rejected")
++	}
++	group.selected = group
++	if response := raahLocationRequest(group, pool, true); response.Code != http.StatusBadRequest {
++		t.Fatal("selection cycle was not rejected")
++	}
++}

@@ -1,0 +1,21 @@
+Raah VPN 0.3.15
+
+Android and Windows bundle Tor, IKEv2, SSTP, SoftEther and standard MASQUE.
+Tor profiles use tor://. IKEv2 accepts PSK or EAP-MSCHAPv2. SSTP and SoftEther
+accept username/password over verified TLS and carry IPv4 TCP and UDP.
+SoftEther needs a DHCP-enabled hub. MASQUE uses CONNECT-IP for full IP traffic.
+PPTP is unavailable in Raah.
+
+Add profile accepts QR images on both platforms and offers an integrated
+camera scanner on Android. The decoded value uses the existing import flow.
+Choose another server while connected to reconnect automatically. Subscription
+updates show new usage and labels, and reconnect when the active config changes.
+Fastest server measures Real Delay and connects to the lowest successful result.
+A protocol that only supports delay checks while connected participates when
+it is the active server.
+
+The country flag background is more visible on both platforms. The small flag
+is shown in the Windows server row.
+
+Native protocol interoperability was tested from Linux. The Android APK and
+Windows x64 bundle were built on Linux and still need native device testing.

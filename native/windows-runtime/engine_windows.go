@@ -1,0 +1,383 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const engineVersion = "1.14.4"
+
+type Engine struct {
+	mu           sync.Mutex
+	eventMu      sync.Mutex
+	core         string
+	protection   func() bool
+	current      Status
+	generation   uint64
+	process      *exec.Cmd
+	job          *processJob
+	cancel       context.CancelFunc
+	directory    string
+	done         chan struct{}
+	appsMode     string
+	directBypass bool
+	closed       bool
+	latency      *latencySession
+	OnStatus     func(Status)
+}
+
+func NewEngine(corePath string, protection func() bool) *Engine {
+	return &Engine{core: corePath, protection: protection, current: Status{State: "disconnected"}, appsMode: "all"}
+}
+func (e *Engine) Status() Status { e.mu.Lock(); defer e.mu.Unlock(); return e.current }
+func (e *Engine) ProtectionCompatible() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return (e.appsMode == "all" && !e.directBypass) || e.current.State == "disconnected" || e.current.State == "error"
+}
+func (e *Engine) Capabilities() map[string]any {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, e.core, "version")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	output, err := cmd.Output()
+	if err != nil {
+		message := engineOperationFailure("Could not inspect the VPN engine", err)
+		var exited *exec.ExitError
+		if errors.As(err, &exited) {
+			message = engineFailure(string(exited.Stderr), exited.ExitCode())
+		}
+		return map[string]any{"available": false, "windowsNative": true, "message": message}
+	}
+	if !regexp.MustCompile(`(?m)^sing-box version 1\.14\.4\s*$`).Match(output) {
+		return map[string]any{"available": false, "windowsNative": true, "message": "Compatible sing-box 1.14.4 engine not found in the core folder."}
+	}
+	return map[string]any{"available": true, "version": engineVersion, "windowsNative": true, "supportsKillSwitch": true}
+}
+func (e *Engine) publish(generation uint64, status Status) bool {
+	// Keep callback/WFP updates ordered with status commits.
+	e.eventMu.Lock()
+	defer e.eventMu.Unlock()
+	e.mu.Lock()
+	if e.closed || e.generation != generation || (status.State == "connected" && !connectionReady(e.current.State, e.process != nil, e.done)) {
+		e.mu.Unlock()
+		return false
+	}
+	e.current = status
+	callback := e.OnStatus
+	e.mu.Unlock()
+	if callback != nil {
+		callback(status)
+	}
+	return true
+}
+func (e *Engine) fail(g uint64, message string) error {
+	e.publish(g, Status{State: "error", Message: message})
+	return errors.New(message)
+}
+func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) {
+	if args.AppsMode == "" {
+		args.AppsMode = "all"
+	}
+	if args.AppsMode != "all" && args.AppsMode != "include" && args.AppsMode != "exclude" {
+		return e.Status(), errors.New("Invalid routing mode.")
+	}
+	if e.protection != nil && e.protection() && args.AppsMode != "all" {
+		return e.Status(), errors.New("Select All apps to use persistent network protection.")
+	}
+	if len(args.Config) > 2*1024*1024 {
+		return e.Status(), errors.New("The configuration is too large.")
+	}
+	var config map[string]any
+	if json.Unmarshal([]byte(args.Config), &config) != nil || config == nil {
+		return e.Status(), errors.New("Invalid JSON configuration.")
+	}
+	if !managedTun(config) {
+		return e.Status(), errors.New("Invalid Raah-managed tunnel configuration.")
+	}
+	if unsafeEngineConfig(config) {
+		return e.Status(), errors.New("Configurations cannot run external executables.")
+	}
+	if e.protection != nil && e.protection() && directRouting(config) {
+		return e.Status(), errors.New("Use a full tunnel without direct routes for persistent network protection.")
+	}
+	e.mu.Lock()
+	if e.closed || e.current.State == "connecting" || e.current.State == "connected" || e.current.State == "disconnecting" {
+		e.mu.Unlock()
+		return e.Status(), errors.New("The engine is busy with another operation.")
+	}
+	e.generation++
+	g := e.generation
+	lifecycle, cancel := context.WithCancel(context.Background())
+	e.cancel = cancel
+	e.appsMode = args.AppsMode
+	e.directBypass = directRouting(config)
+	e.mu.Unlock()
+	stopContext := context.AfterFunc(ctx, cancel)
+	defer stopContext()
+	e.publish(g, Status{State: "connecting", Message: "Starting the tunnel…"})
+	succeeded := false
+	var directory string
+	var cmd *exec.Cmd
+	var owner *processJob
+	defer func() {
+		if !succeeded {
+			cancel()
+			owner.Close()
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			if directory != "" {
+				_ = os.RemoveAll(directory)
+			}
+		}
+	}()
+	fail := func(message string) (Status, error) { err := e.fail(g, message); return e.Status(), err }
+	if caps := e.Capabilities(); caps["available"] != true {
+		message, _ := caps["message"].(string)
+		if message == "" {
+			message = "A compatible VPN engine is unavailable."
+		}
+		return fail(message)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return fail("The local control port is unavailable.")
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	secretBytes := make([]byte, 32)
+	if _, err = rand.Read(secretBytes); err != nil {
+		return fail("Could not generate the local control key.")
+	}
+	secret := hex.EncodeToString(secretBytes)
+	experimental, ok := config["experimental"].(map[string]any)
+	if !ok {
+		experimental = map[string]any{}
+	}
+	experimental["clash_api"] = map[string]any{"external_controller": fmt.Sprintf("127.0.0.1:%d", port), "secret": secret}
+	config["experimental"] = experimental
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return fail("The private app folder is unavailable.")
+	}
+	base = filepath.Join(base, "Raah", "runtime")
+	if err = privateDirectory(base); err != nil {
+		return fail("Could not secure the engine working folder.")
+	}
+	directory, err = os.MkdirTemp(base, "tunnel-")
+	if err != nil {
+		return fail("Could not create the engine working folder.")
+	}
+	if err = privateDirectory(directory); err != nil {
+		return fail("Could not secure the engine working folder.")
+	}
+	data, err := json.Marshal(config)
+	if err != nil {
+		return fail("Could not generate the engine configuration.")
+	}
+	configFile := filepath.Join(directory, "config.json")
+	if err = os.WriteFile(configFile, data, 0600); err != nil {
+		return fail("Could not write the private configuration.")
+	}
+	checkCtx, checkCancel := context.WithTimeout(lifecycle, 20*time.Second)
+	check := exec.CommandContext(checkCtx, e.core, "check", "-c", configFile)
+	check.Dir = directory
+	check.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	var checkOutput engineOutput
+	check.Stdout = &checkOutput
+	check.Stderr = &checkOutput
+	err = check.Run()
+	checkCancel()
+	if err != nil {
+		if lifecycle.Err() != nil {
+			return e.Status(), context.Canceled
+		}
+		if check.ProcessState == nil {
+			return fail(engineOperationFailure("Could not run the configuration check", err))
+		}
+		code := -1
+		if check.ProcessState != nil {
+			code = check.ProcessState.ExitCode()
+		}
+		return fail("Configuration check failed. " + engineFailure(checkOutput.String(), code))
+	}
+	if lifecycle.Err() != nil {
+		return e.Status(), context.Canceled
+	}
+	cmd = exec.CommandContext(lifecycle, e.core, "run", "-c", configFile)
+	cmd.Dir = directory
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	var output engineOutput
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err = cmd.Start(); err != nil {
+		return fail(engineOperationFailure("Could not start the VPN engine", err))
+	}
+	owner, err = newProcessJob(cmd.Process.Pid)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fail(engineOperationFailure("Could not securely manage the VPN engine process", err))
+	}
+	done := make(chan struct{})
+	e.mu.Lock()
+	if e.generation != g || e.closed || lifecycle.Err() != nil {
+		e.mu.Unlock()
+		owner.Close()
+		_ = cmd.Wait()
+		return e.Status(), context.Canceled
+	}
+	e.process = cmd
+	e.job = owner
+	e.directory = directory
+	e.done = done
+	e.latency = &latencySession{ctx: lifecycle, port: port, secret: secret, target: latencyTarget(config)}
+	e.mu.Unlock()
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+		cancel()
+		owner.Close()
+		_ = os.RemoveAll(directory)
+		e.mu.Lock()
+		active := e.generation == g && !e.closed
+		if active {
+			e.process = nil
+			e.job = nil
+			e.directory = ""
+			e.cancel = nil
+			e.done = nil
+			e.latency = nil
+		}
+		e.mu.Unlock()
+		if active {
+			e.publish(g, Status{State: "error", Message: engineFailure(output.String(), cmd.ProcessState.ExitCode())})
+		}
+	}()
+	transport := &http.Transport{Proxy: nil}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 1500 * time.Millisecond}
+	startupDeadline := time.NewTimer(30 * time.Second)
+	defer startupDeadline.Stop()
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-lifecycle.Done():
+			return e.Status(), context.Canceled
+		case <-done:
+			return fail(engineFailure(output.String(), cmd.ProcessState.ExitCode()))
+		case <-startupDeadline.C:
+			return fail("The tunnel took too long to start.")
+		case <-ticker.C:
+			request, _ := http.NewRequestWithContext(lifecycle, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/version", port), nil)
+			request.Header.Set("Authorization", "Bearer "+secret)
+			response, requestErr := client.Do(request)
+			if requestErr != nil {
+				continue
+			}
+			body, readErr := io.ReadAll(io.LimitReader(response.Body, 8192))
+			response.Body.Close()
+			var version map[string]any
+			if readErr != nil || response.StatusCode != 200 || json.Unmarshal(body, &version) != nil {
+				continue
+			}
+			if v, _ := version["version"].(string); !strings.Contains(v, engineVersion) {
+				continue
+			}
+			_ = os.Remove(configFile)
+			status := Status{State: "connected", StartedAt: time.Now().UnixMilli()}
+			if !e.publish(g, status) {
+				return e.Status(), context.Canceled
+			}
+			succeeded = true
+			return status, nil
+		}
+	}
+}
+func (e *Engine) Disconnect() (Status, error) {
+	e.mu.Lock()
+	if e.current.State == "disconnecting" {
+		s := e.current
+		e.mu.Unlock()
+		return s, nil
+	}
+	e.generation++
+	g := e.generation
+	cancel, cmd, job, directory, done := e.cancel, e.process, e.job, e.directory, e.done
+	e.cancel = nil
+	e.process = nil
+	e.job = nil
+	e.directory = ""
+	e.done = nil
+	e.latency = nil
+	e.mu.Unlock()
+	e.publish(g, Status{State: "disconnecting", Message: "Stopping the tunnel…"})
+	if cancel != nil {
+		cancel()
+	}
+	job.Close()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			return e.Status(), e.fail(g, "Could not confirm the engine stopped. Check network protection.")
+		}
+	}
+	if directory != "" {
+		_ = os.RemoveAll(directory)
+	}
+	status := Status{State: "disconnected"}
+	e.publish(g, status)
+	return status, nil
+}
+func (e *Engine) Close() { _, _ = e.Disconnect(); e.mu.Lock(); e.closed = true; e.mu.Unlock() }
+
+func (e *Engine) ProbeLatency(ctx context.Context, args LatencyArgs) LatencyResult {
+	if !args.Connected {
+		if args.Locate {
+			return locationUnavailable()
+		}
+		return e.probeCandidateLatency(ctx, args.Config)
+	}
+	e.mu.Lock()
+	session, generation := e.latency, e.generation
+	active := !e.closed && e.current.State == "connected"
+	e.mu.Unlock()
+	if !active {
+		return args.unavailable()
+	}
+	var result LatencyResult
+	if args.Locate {
+		result = session.locate(ctx)
+	} else {
+		result = session.probe(ctx)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.generation != generation || e.current.State != "connected" || e.latency != session {
+		return args.unavailable()
+	}
+	return result
+}

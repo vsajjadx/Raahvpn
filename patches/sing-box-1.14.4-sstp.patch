@@ -1,0 +1,4969 @@
+diff --git a/include/registry.go b/include/registry.go
+index 9bb9220..6db8ee3 100644
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -81,6 +81,7 @@ func OutboundRegistry() *outbound.Registry {
+ 	registry := outbound.NewRegistry()
+ 
+ 	direct.RegisterOutbound(registry)
++	registerSSTPOutbound(registry)
+ 	bridge.RegisterOutbound(registry)
+ 
+ 	block.RegisterOutbound(registry)
+diff --git a/include/sstp.go b/include/sstp.go
+new file mode 100644
+index 0000000..2cd702e
+--- /dev/null
++++ b/include/sstp.go
+@@ -0,0 +1,12 @@
++//go:build with_gvisor
++
++package include
++
++import (
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/protocol/raahsstp"
++)
++
++func registerSSTPOutbound(registry *outbound.Registry) {
++	raahsstp.RegisterOutbound(registry)
++}
+diff --git a/include/sstp_stub.go b/include/sstp_stub.go
+new file mode 100644
+index 0000000..3dd0156
+--- /dev/null
++++ b/include/sstp_stub.go
+@@ -0,0 +1,7 @@
++//go:build !with_gvisor
++
++package include
++
++import "github.com/sagernet/sing-box/adapter/outbound"
++
++func registerSSTPOutbound(registry *outbound.Registry) {}
+diff --git a/option/raahsstp.go b/option/raahsstp.go
+new file mode 100644
+index 0000000..2dd26d4
+--- /dev/null
++++ b/option/raahsstp.go
+@@ -0,0 +1,18 @@
++package option
++
++import "github.com/sagernet/sing/common/json/badoption"
++
++type SSTPOutboundOptions struct {
++	DialerOptions
++	ServerOptions
++	Username string         `json:"username"`
++	Password string         `json:"password"`
++	TLS      SSTPTLSOptions `json:"tls,omitempty"`
++}
++
++type SSTPTLSOptions struct {
++	Enabled     *bool                      `json:"enabled,omitempty"`
++	ServerName  string                     `json:"server_name,omitempty"`
++	Certificate badoption.Listable[string] `json:"certificate,omitempty"`
++	Insecure    bool                       `json:"insecure,omitempty"`
++}
+diff --git a/protocol/raahsstp/outbound.go b/protocol/raahsstp/outbound.go
+new file mode 100644
+index 0000000..3de12fa
+--- /dev/null
++++ b/protocol/raahsstp/outbound.go
+@@ -0,0 +1,167 @@
++//go:build with_gvisor
++
++package raahsstp
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"strings"
++	"sync"
++	"sync/atomic"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/common/dialer"
++	"github.com/sagernet/sing-box/common/raahnetstack"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-box/transport/raahsstp"
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++)
++
++const outboundType = "sstp"
++
++func RegisterOutbound(registry *outbound.Registry) {
++	outbound.Register[option.SSTPOutboundOptions](registry, outboundType, NewOutbound)
++}
++
++type Outbound struct {
++	outbound.Adapter
++	logger    log.ContextLogger
++	dnsRouter adapter.DNSRouter
++	config    raahsstp.Config
++	device    atomic.Pointer[raahnetstack.Device]
++}
++
++var _ adapter.Lifecycle = (*Outbound)(nil)
++
++func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.SSTPOutboundOptions) (adapter.Outbound, error) {
++	if options.TLS.Insecure || options.TLS.Enabled != nil && !*options.TLS.Enabled {
++		return nil, errors.New("SSTP requires TLS certificate verification")
++	}
++	config := raahsstp.Config{
++		Server: options.Server, Port: int(options.ServerPort),
++		Username: options.Username, Password: options.Password,
++		SNI: options.TLS.ServerName, CACerts: []byte(strings.Join(options.TLS.Certificate, "\n")),
++	}
++	if err := config.Validate(); err != nil {
++		return nil, err
++	}
++	carrier, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
++	if err != nil {
++		return nil, err
++	}
++	config.DialConn = func(ctx context.Context, network, address string) (net.Conn, error) {
++		return carrier.DialContext(ctx, network, M.ParseSocksaddr(address))
++	}
++	return &Outbound{
++		Adapter: outbound.NewAdapterWithDialerOptions(outboundType, tag,
++			[]string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
++		logger: logger, dnsRouter: service.FromContext[adapter.DNSRouter](ctx), config: config,
++	}, nil
++}
++
++func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	// Network detection and bootstrap DNS have started before the carrier dials.
++	if stage != adapter.StartStatePostStart {
++		return nil
++	}
++	session, result, err := raahsstp.Dial(scope.Context(), o.config)
++	if err != nil {
++		// Errors supplied by SSTP peers can contain arbitrary text.
++		return errors.New("SSTP could not establish an authenticated tunnel")
++	}
++	address, _ := netip.AddrFromSlice(result.LocalIP.To4())
++	device, err := raahnetstack.New(uint32(result.MTU), []netip.Prefix{netip.PrefixFrom(address, 32)})
++	if err != nil {
++		_ = session.Close()
++		return err
++	}
++	ctx, cancel := context.WithCancel(scope.Context())
++	var stopOnce sync.Once
++	stop := func() error {
++		stopOnce.Do(func() {
++			cancel()
++			o.device.CompareAndSwap(device, nil)
++			_ = session.Close()
++			_ = device.Close()
++		})
++		return nil
++	}
++	o.device.Store(device)
++	scope.Add(stop)
++	go func() {
++		packet := make([]byte, 65535)
++		for {
++			length, err := session.ReadIP(packet)
++			if err != nil || device.WriteIP(packet[:length]) != nil {
++				break
++			}
++		}
++		if ctx.Err() == nil {
++			o.logger.Warn("SSTP tunnel ended")
++		}
++		_ = stop()
++	}()
++	go func() {
++		for {
++			packet, err := device.ReadIP(ctx)
++			if err != nil || session.WriteIP(packet) != nil {
++				break
++			}
++		}
++		_ = stop()
++	}()
++	return nil
++}
++
++func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	device := o.device.Load()
++	if device == nil {
++		return nil, net.ErrClosed
++	}
++	if !destination.IsDomain() {
++		return device.DialContext(ctx, network, destination)
++	}
++	addresses, err := o.lookup(ctx, destination)
++	if err != nil {
++		return nil, err
++	}
++	return N.DialSerial(ctx, device, network, destination, addresses)
++}
++
++func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	device := o.device.Load()
++	if device == nil {
++		return nil, net.ErrClosed
++	}
++	if !destination.IsDomain() {
++		return device.ListenPacket(ctx, destination)
++	}
++	addresses, err := o.lookup(ctx, destination)
++	if err != nil {
++		return nil, err
++	}
++	conn, address, err := N.ListenSerial(ctx, device, destination, addresses)
++	if err != nil {
++		return nil, err
++	}
++	return bufio.NewNATPacketConn(bufio.NewPacketConn(conn), M.SocksaddrFrom(address, destination.Port), destination), nil
++}
++
++func (o *Outbound) lookup(ctx context.Context, destination M.Socksaddr) ([]netip.Addr, error) {
++	addresses, err := o.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv4Only})
++	if err != nil {
++		return nil, err
++	}
++	if len(addresses) == 0 {
++		return nil, errors.New("SSTP destination has no IPv4 DNS answer")
++	}
++	return addresses, nil
++}
+diff --git a/transport/raahsstp/LICENSE-SwiftSSTP b/transport/raahsstp/LICENSE-SwiftSSTP
+new file mode 100644
+index 0000000..2d7aab9
+--- /dev/null
++++ b/transport/raahsstp/LICENSE-SwiftSSTP
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 SwiftSSTP contributors
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/transport/raahsstp/NOTICE-Veepin b/transport/raahsstp/NOTICE-Veepin
+new file mode 100644
+index 0000000..0581222
+--- /dev/null
++++ b/transport/raahsstp/NOTICE-Veepin
+@@ -0,0 +1,27 @@
++SwiftSSTP SSTP client
++======================
++
++The protocol stack under internal/ (PPP, MS-CHAPv2/MPPE, SSTP wire codec,
++crypto binding, control handshake) is derived from the veepin project
++(https://github.com/xen0bit/veepin), used under the MIT License:
++
++MIT License
++Copyright (c) 2026 Remy
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/transport/raahsstp/PROVENANCE.md b/transport/raahsstp/PROVENANCE.md
+new file mode 100644
+index 0000000..fdb18c9
+--- /dev/null
++++ b/transport/raahsstp/PROVENANCE.md
+@@ -0,0 +1,7 @@
++# SSTP protocol source
++
++The code under internal/ was extracted from MIT-licensed SwiftSSTP commit
++86142d65a951da9585fa9065c1e67a571e772230 (https://github.com/alichdrdzn/swiftsstp).
++Its origins in Veepin are recorded in NOTICE-Veepin. The two MIT notices are
++included alongside this file. Raah supplies the session lifecycle, socket
++protection, certificate policy, and userspace IP stack integration.
+diff --git a/transport/raahsstp/internal/cryptoutil/secret.go b/transport/raahsstp/internal/cryptoutil/secret.go
+new file mode 100644
+index 0000000..9669aae
+--- /dev/null
++++ b/transport/raahsstp/internal/cryptoutil/secret.go
+@@ -0,0 +1,28 @@
++package cryptoutil
++
++// Comparing secrets.
++//
++// Every protocol here has at least one place where it checks a value the peer
++// supplied against one it computed: an MS-CHAPv2 response, an authentication
++// proof, a packet tag. Those comparisons must not leak, through timing, how much
++// of the value was correct — an attacker who learns "the first byte matched"
++// can recover the whole thing byte by byte instead of guessing it at once.
++//
++// This existing as a named function is the point. Before it, each site decided
++// independently, and they did not all decide the same way: the EAP server used
++// subtle.ConstantTimeCompare while the PPP server used == on a fixed-size array,
++// for the same MS-CHAPv2 response. A shared helper makes the next site correct
++// by default and makes the wrong choice visible in review.
++
++import "crypto/subtle"
++
++// SecretEqual reports whether two secret-derived values are equal, in time that
++// does not depend on how much of them matches.
++//
++// Use it for anything an attacker can supply and retry: authentication
++// responses, MACs, tags, proofs. Length is not secret — a mismatch there is
++// reported immediately, since the sizes involved are fixed by the protocol and
++// visible on the wire anyway.
++func SecretEqual(a, b []byte) bool {
++	return subtle.ConstantTimeCompare(a, b) == 1
++}
+diff --git a/transport/raahsstp/internal/mschap/mppe.go b/transport/raahsstp/internal/mschap/mppe.go
+new file mode 100644
+index 0000000..bff7d59
+--- /dev/null
++++ b/transport/raahsstp/internal/mschap/mppe.go
+@@ -0,0 +1,74 @@
++package mschap
++
++import (
++	"crypto/sha1" //nolint:gosec // SHA1 is required by the MPPE key derivation, not chosen for security
++)
++
++// HLAKLen is the size of the SSTP higher-layer authentication key: the two
++// 16-octet MPPE master keys concatenated.
++const HLAKLen = 32
++
++// MPPE key-derivation constants (RFC 3079 section 3).
++var (
++	magicMaster  = []byte("This is the MPPE Master Key")
++	magicSend    = []byte("On the client side, this is the send key; on the server side, it is the receive key.")
++	magicReceive = []byte("On the client side, this is the receive key; on the server side, it is the send key.")
++	shsPad1      = make([]byte, 40)      // 40 octets of 0x00
++	shsPad2      = bytesRepeat(0xf2, 40) // 40 octets of 0xf2
++)
++
++func bytesRepeat(b byte, n int) []byte {
++	out := make([]byte, n)
++	for i := range out {
++		out[i] = b
++	}
++	return out
++}
++
++// getMasterKey is RFC 3079 GetMasterKey: SHA1(PasswordHashHash | NTResponse |
++// Magic1) truncated to 16 octets.
++func getMasterKey(passwordHashHash [ntHashLen]byte, ntResponse [NTResponseLen]byte) [16]byte {
++	h := sha1.New()
++	h.Write(passwordHashHash[:])
++	h.Write(ntResponse[:])
++	h.Write(magicMaster)
++	var mk [16]byte
++	copy(mk[:], h.Sum(nil))
++	return mk
++}
++
++// getAsymmetricStartKey is RFC 3079 GetAsymmetricStartKey: SHA1(MasterKey |
++// SHSpad1 | Magic | SHSpad2) truncated to keyLen. The send/receive choice
++// depends on the side; magicSend is used when isSend and isServer differ (so a
++// client's send key uses magicSend, its receive key magicReceive).
++func getAsymmetricStartKey(masterKey [16]byte, keyLen int, isSend, isServer bool) []byte {
++	magic := magicReceive
++	if isSend != isServer {
++		magic = magicSend
++	}
++	h := sha1.New()
++	h.Write(masterKey[:])
++	h.Write(shsPad1)
++	h.Write(magic)
++	h.Write(shsPad2)
++	return h.Sum(nil)[:keyLen]
++}
++
++// ClientHLAK derives the SSTP client's higher-layer authentication key from a
++// completed MS-CHAPv2 exchange: the client's MPPE MasterSendKey concatenated
++// with its MasterReceiveKey (MS-SSTP section 3.2.5.2.2).
++//
++//	ClientHLAK = ClientSendKey || ClientReceiveKey
++func ClientHLAK(password string, ntResponse [NTResponseLen]byte) [HLAKLen]byte {
++	passwordHash := NTPasswordHash(password)
++	passwordHashHash := ntPasswordHashHash(passwordHash)
++	masterKey := getMasterKey(passwordHashHash, ntResponse)
++
++	send := getAsymmetricStartKey(masterKey, 16, true, false)
++	recv := getAsymmetricStartKey(masterKey, 16, false, false)
++
++	var hlak [HLAKLen]byte
++	copy(hlak[:16], send)
++	copy(hlak[16:], recv)
++	return hlak
++}
+diff --git a/transport/raahsstp/internal/mschap/mschap.go b/transport/raahsstp/internal/mschap/mschap.go
+new file mode 100644
+index 0000000..78237d9
+--- /dev/null
++++ b/transport/raahsstp/internal/mschap/mschap.go
+@@ -0,0 +1,156 @@
++// Package mschap implements the MS-CHAPv2 authentication primitives (RFC 2759)
++// and the MPPE key derivation (RFC 3079) that a PPP client needs, plus the
++// higher-layer authentication key (HLAK) SSTP's crypto binding is built from.
++//
++// It is deliberately transport-agnostic: it computes challenge responses,
++// verifies the server's authenticator, and derives the MPPE master keys, but
++// knows nothing of PPP framing or SSTP. The IKEv2 EAP server has its own
++// MS-CHAPv2 path geared to deriving the IKEv2 MSK; this package instead derives
++// the MPPE send/receive keys, which is what SSTP binds to the TLS channel.
++//
++// The constructions are from RFC 2759 (NT hash, challenge hash, NT response,
++// authenticator response) and RFC 3079 section 3 (GetMasterKey,
++// GetAsymmetricStartKey). All are little used elsewhere and easy to get subtly
++// wrong, so each is covered by the RFCs' own test vectors.
++package mschap
++
++import (
++	"crypto/cipher"
++	"crypto/des"  //nolint:gosec // DES is required by the MS-CHAPv2 wire construction, not chosen for security
++	"crypto/sha1" //nolint:gosec // SHA1 is required by MS-CHAPv2/MPPE, not chosen for security
++	"encoding/binary"
++	"strings"
++	"unicode/utf16"
++
++	"golang.org/x/crypto/md4" //nolint:staticcheck // MD4 is required by NT hashing, not chosen for security
++)
++
++// ChallengeLen and related fixed sizes from RFC 2759.
++const (
++	ChallengeLen  = 16 // authenticator and peer challenges
++	NTResponseLen = 24
++	ntHashLen     = 16
++)
++
++// utf16LE encodes a password as UTF-16 little-endian, the form NT hashing runs
++// MD4 over.
++func utf16LE(s string) []byte {
++	u := utf16.Encode([]rune(s))
++	b := make([]byte, len(u)*2)
++	for i, r := range u {
++		binary.LittleEndian.PutUint16(b[i*2:], r)
++	}
++	return b
++}
++
++// NTPasswordHash is MD4 of the UTF-16LE password (RFC 2759 NtPasswordHash).
++func NTPasswordHash(password string) [ntHashLen]byte {
++	return md4Sum(utf16LE(password))
++}
++
++// ntPasswordHashHash is MD4 of the NT hash (RFC 2759 HashNtPasswordHash); RFC
++// 3079 calls it PasswordHashHash.
++func ntPasswordHashHash(ntHash [ntHashLen]byte) [ntHashLen]byte {
++	return md4Sum(ntHash[:])
++}
++
++func md4Sum(b []byte) [16]byte {
++	h := md4.New()
++	h.Write(b)
++	var out [16]byte
++	copy(out[:], h.Sum(nil))
++	return out
++}
++
++// ChallengeHash is SHA1(PeerChallenge | AuthenticatorChallenge | UserName)
++// truncated to 8 octets (RFC 2759 section 8.2). UserName is the bare account
++// name, as sent in the response.
++func ChallengeHash(peerChallenge, authChallenge [ChallengeLen]byte, username string) [8]byte {
++	h := sha1.New()
++	h.Write(peerChallenge[:])
++	h.Write(authChallenge[:])
++	h.Write([]byte(username))
++	var out [8]byte
++	copy(out[:], h.Sum(nil))
++	return out
++}
++
++// GenerateNTResponse builds the 24-octet NT response (RFC 2759 section 8.1): the
++// 8-octet challenge hash encrypted with the NT password hash under three DES
++// keys.
++func GenerateNTResponse(authChallenge, peerChallenge [ChallengeLen]byte, username, password string) [NTResponseLen]byte {
++	challenge := ChallengeHash(peerChallenge, authChallenge, username)
++	passwordHash := NTPasswordHash(password)
++	return challengeResponse(challenge, passwordHash)
++}
++
++// challengeResponse is RFC 2759 section 8.5: pad the 16-octet hash to 21, split
++// into three 7-octet DES keys, and encrypt the challenge under each.
++func challengeResponse(challenge [8]byte, passwordHash [ntHashLen]byte) [NTResponseLen]byte {
++	var z [21]byte
++	copy(z[:], passwordHash[:])
++	var resp [NTResponseLen]byte
++	for i := range 3 {
++		block := desBlock(z[i*7 : i*7+7])
++		block.Encrypt(resp[i*8:], challenge[:])
++	}
++	return resp
++}
++
++// desBlock expands a 7-octet key to the 8-octet form DES needs (each octet
++// carries 7 key bits plus a parity bit, which DES ignores) and returns the
++// cipher.
++func desBlock(key7 []byte) cipher.Block {
++	var k [8]byte
++	k[0] = key7[0]
++	k[1] = key7[0]<<7 | key7[1]>>1
++	k[2] = key7[1]<<6 | key7[2]>>2
++	k[3] = key7[2]<<5 | key7[3]>>3
++	k[4] = key7[3]<<4 | key7[4]>>4
++	k[5] = key7[4]<<3 | key7[5]>>5
++	k[6] = key7[5]<<2 | key7[6]>>6
++	k[7] = key7[6] << 1
++	block, err := des.NewCipher(k[:]) //nolint:gosec // see package doc: DES is the wire requirement
++	if err != nil {
++		panic("mschap: des key: " + err.Error()) // an 8-byte key never errors
++	}
++	return block
++}
++
++var (
++	magicSigning = []byte("Magic server to client signing constant")
++	magicPad     = []byte("Pad to make it do more than one iteration")
++)
++
++// AuthenticatorResponse builds the server's expected "S=<40 hex>" authenticator
++// response (RFC 2759 section 8.7), so the client can verify the server proved
++// knowledge of the password.
++func AuthenticatorResponse(authChallenge, peerChallenge [ChallengeLen]byte, username, password string, ntResponse [NTResponseLen]byte) string {
++	passwordHash := NTPasswordHash(password)
++	passwordHashHash := ntPasswordHashHash(passwordHash)
++
++	h := sha1.New()
++	h.Write(passwordHashHash[:])
++	h.Write(ntResponse[:])
++	h.Write(magicSigning)
++	digest := h.Sum(nil)
++
++	challenge := ChallengeHash(peerChallenge, authChallenge, username)
++	h.Reset()
++	h.Write(digest)
++	h.Write(challenge[:])
++	h.Write(magicPad)
++	digest = h.Sum(nil)
++
++	return "S=" + strings.ToUpper(hexEncode(digest))
++}
++
++func hexEncode(b []byte) string {
++	const hexdigits = "0123456789ABCDEF"
++	out := make([]byte, len(b)*2)
++	for i, c := range b {
++		out[i*2] = hexdigits[c>>4]
++		out[i*2+1] = hexdigits[c&0x0f]
++	}
++	return string(out)
++}
+diff --git a/transport/raahsstp/internal/mschap/mschap_test.go b/transport/raahsstp/internal/mschap/mschap_test.go
+new file mode 100644
+index 0000000..2a68d4a
+--- /dev/null
++++ b/transport/raahsstp/internal/mschap/mschap_test.go
+@@ -0,0 +1,98 @@
++package mschap
++
++import (
++	"bytes"
++	"encoding/hex"
++	"testing"
++)
++
++// The known-answer vectors are from RFC 2759 section 9.2 (MS-CHAPv2) and the
++// MPPE derivation in RFC 3079. They pin the whole chain — NT hash, challenge
++// hash, NT response, authenticator response, and the master key — so a wrong
++// endianness or magic constant fails loudly here rather than at interop.
++var (
++	vecUser     = "User"
++	vecPassword = "clientPass"
++	vecAuthCh   = mustHex16("5B5D7C7D7B3F2F3E3C2C602132262628")
++	vecPeerCh   = mustHex16("21402324255E262A28295F2B3A337C7E")
++)
++
++func mustHex16(s string) [16]byte {
++	b, err := hex.DecodeString(s)
++	if err != nil || len(b) != 16 {
++		panic("bad test vector: " + s)
++	}
++	var out [16]byte
++	copy(out[:], b)
++	return out
++}
++
++func TestNTPasswordHash(t *testing.T) {
++	got := NTPasswordHash(vecPassword)
++	// RFC 2759 section 9.2.2: PasswordHash = 44 EB BA 8D 53 12 B8 D6 11 47 44 11
++	// F5 69 89 AE.
++	want := "44EBBA8D5312B8D611474411F56989AE"
++	if hexUpper(got[:]) != want {
++		t.Errorf("NTPasswordHash = %s, want %s", hexUpper(got[:]), want)
++	}
++}
++
++func TestChallengeHash(t *testing.T) {
++	got := ChallengeHash(vecPeerCh, vecAuthCh, vecUser)
++	want := "D02E4386BCE91226"
++	if hexUpper(got[:]) != want {
++		t.Errorf("ChallengeHash = %s, want %s", hexUpper(got[:]), want)
++	}
++}
++
++func TestGenerateNTResponse(t *testing.T) {
++	got := GenerateNTResponse(vecAuthCh, vecPeerCh, vecUser, vecPassword)
++	want := "82309ECD8D708B5EA08FAA3981CD83544233114A3D85D6DF"
++	if hexUpper(got[:]) != want {
++		t.Errorf("GenerateNTResponse = %s, want %s", hexUpper(got[:]), want)
++	}
++}
++
++func TestAuthenticatorResponse(t *testing.T) {
++	ntResp := GenerateNTResponse(vecAuthCh, vecPeerCh, vecUser, vecPassword)
++	got := AuthenticatorResponse(vecAuthCh, vecPeerCh, vecUser, vecPassword, ntResp)
++	want := "S=407A5589115FD0D6209F510FE9C04566932CDA56"
++	if got != want {
++		t.Errorf("AuthenticatorResponse = %s, want %s", got, want)
++	}
++}
++
++func TestMasterKey(t *testing.T) {
++	// RFC 3079 section 4.5.1: with this password and NT response the MasterKey is
++	// FDECE3717A8C838CB388E527AE3CDD31.
++	ntResp := GenerateNTResponse(vecAuthCh, vecPeerCh, vecUser, vecPassword)
++	ph := NTPasswordHash(vecPassword)
++	phh := ntPasswordHashHash(ph)
++	mk := getMasterKey(phh, ntResp)
++	want := "FDECE3717A8C838CB388E527AE3CDD31"
++	if hexUpper(mk[:]) != want {
++		t.Errorf("MasterKey = %s, want %s", hexUpper(mk[:]), want)
++	}
++}
++
++func TestClientHLAKLength(t *testing.T) {
++	ntResp := GenerateNTResponse(vecAuthCh, vecPeerCh, vecUser, vecPassword)
++	hlak := ClientHLAK(vecPassword, ntResp)
++	if len(hlak) != HLAKLen {
++		t.Fatalf("HLAK length = %d, want %d", len(hlak), HLAKLen)
++	}
++	// The two halves are the distinct send and receive keys, so they must differ.
++	if bytes.Equal(hlak[:16], hlak[16:]) {
++		t.Error("HLAK send and receive halves are identical")
++	}
++}
++
++func hexUpper(b []byte) string {
++	const d = "0123456789ABCDEF"
++	out := make([]byte, len(b)*2)
++	for i, c := range b {
++		out[i*2] = d[c>>4]
++		out[i*2+1] = d[c&0xf]
++	}
++	return string(out)
++}
+diff --git a/transport/raahsstp/internal/ppp/chap.go b/transport/raahsstp/internal/ppp/chap.go
+new file mode 100644
+index 0000000..9efd248
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/chap.go
+@@ -0,0 +1,139 @@
++package ppp
++
++import (
++	"crypto/rand"
++	"fmt"
++	"strings"
++
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/cryptoutil"
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/mschap"
++)
++
++// CHAP codes (RFC 1994), reused by MS-CHAPv2.
++const (
++	chapChallenge = 1
++	chapResponse  = 2
++	chapSuccess   = 3
++	chapFailure   = 4
++)
++
++// mschapFlagsLen and the response value layout (RFC 2759 section 6): a 49-octet
++// value of PeerChallenge(16) | Reserved(8) | NTResponse(24) | Flags(1).
++const mschapResponseValueLen = 16 + 8 + mschap.NTResponseLen + 1
++
++// parseChallenge extracts the authenticator challenge and server name from an
++// MS-CHAPv2 Challenge packet body (Value-Size | Value | Name).
++func parseChallenge(body []byte) (authChallenge [mschap.ChallengeLen]byte, name string, ok bool) {
++	if len(body) < 1 {
++		return authChallenge, "", false
++	}
++	size := int(body[0])
++	if size != mschap.ChallengeLen || len(body) < 1+size {
++		return authChallenge, "", false
++	}
++	copy(authChallenge[:], body[1:1+size])
++	return authChallenge, string(body[1+size:]), true
++}
++
++// buildResponse builds an MS-CHAPv2 Response packet body for the given
++// challenge, generating a random peer challenge. It returns the body and the
++// values needed later to verify the server and derive the HLAK.
++func buildResponse(authChallenge [mschap.ChallengeLen]byte, username, password string) (body []byte, peerChallenge [mschap.ChallengeLen]byte, ntResponse [mschap.NTResponseLen]byte, err error) {
++	if _, err = rand.Read(peerChallenge[:]); err != nil {
++		return nil, peerChallenge, ntResponse, fmt.Errorf("ppp: peer challenge: %w", err)
++	}
++	ntResponse = mschap.GenerateNTResponse(authChallenge, peerChallenge, username, password)
++
++	var value [mschapResponseValueLen]byte
++	copy(value[:16], peerChallenge[:])
++	// bytes 16..24 reserved (zero)
++	copy(value[24:48], ntResponse[:])
++	// byte 48 flags (zero)
++
++	body = make([]byte, 0, 1+len(value)+len(username))
++	body = append(body, byte(len(value)))
++	body = append(body, value[:]...)
++	body = append(body, username...)
++	return body, peerChallenge, ntResponse, nil
++}
++
++// verifySuccess checks the server's MS-CHAPv2 Success message carries the
++// authenticator response the client expects, proving the server knew the
++// password. The Success body is "S=<40 hex>[ M=<message>]".
++func verifySuccess(body []byte, authChallenge, peerChallenge [mschap.ChallengeLen]byte, username, password string, ntResponse [mschap.NTResponseLen]byte) error {
++	msg := string(body)
++	fields := strings.Fields(msg)
++	if len(fields) == 0 || !strings.HasPrefix(fields[0], "S=") {
++		return fmt.Errorf("ppp: malformed MS-CHAPv2 success %q", msg)
++	}
++	want := mschap.AuthenticatorResponse(authChallenge, peerChallenge, username, password, ntResponse)
++	if !strings.EqualFold(fields[0], want) {
++		return fmt.Errorf("%w: server authenticator mismatch", ErrAuth)
++	}
++	return nil
++}
++
++// buildChallenge builds the authenticator's MS-CHAPv2 Challenge packet body
++// (Value-Size | Value | Name) — the server-role counterpart of parseChallenge.
++func buildChallenge(authChallenge [mschap.ChallengeLen]byte, name string) []byte {
++	body := make([]byte, 0, 1+mschap.ChallengeLen+len(name))
++	body = append(body, mschap.ChallengeLen)
++	body = append(body, authChallenge[:]...)
++	body = append(body, name...)
++	return body
++}
++
++// parseResponse decodes a client's MS-CHAPv2 Response body (Value-Size | Value |
++// Name), extracting the peer challenge, NT response and username — the
++// server-role counterpart of buildResponse.
++func parseResponse(body []byte) (peerChallenge [mschap.ChallengeLen]byte, ntResponse [mschap.NTResponseLen]byte, username string, ok bool) {
++	if len(body) < 1 {
++		return peerChallenge, ntResponse, "", false
++	}
++	size := int(body[0])
++	if size != mschapResponseValueLen || len(body) < 1+size {
++		return peerChallenge, ntResponse, "", false
++	}
++	value := body[1 : 1+size]
++	copy(peerChallenge[:], value[:16])
++	// value[16:24] reserved
++	copy(ntResponse[:], value[24:48])
++	// value[48] flags
++	return peerChallenge, ntResponse, string(body[1+size:]), true
++}
++
++// verifyResponse checks a client's NT response by recomputing it from the
++// password the server holds; a match proves the client knew the password.
++//
++// The comparison is constant-time. Array equality in Go compiles to a
++// short-circuiting memequal, which leaks through timing how many leading octets
++// matched -- and this is the server's password check, so an attacker can retry
++// it. The EAP server has always used a constant-time compare for exactly this
++// value; this path had not, which is the kind of divergence a shared helper
++// exists to prevent.
++func verifyResponse(authChallenge, peerChallenge [mschap.ChallengeLen]byte, username, password string, ntResponse [mschap.NTResponseLen]byte) bool {
++	want := mschap.GenerateNTResponse(authChallenge, peerChallenge, username, password)
++	return cryptoutil.SecretEqual(want[:], ntResponse[:])
++}
++
++// buildSuccess builds the authenticator's MS-CHAPv2 Success body ("S=<40 hex>"),
++// which proves to the client that the server also knew the password.
++func buildSuccess(authChallenge, peerChallenge [mschap.ChallengeLen]byte, username, password string, ntResponse [mschap.NTResponseLen]byte) []byte {
++	return []byte(mschap.AuthenticatorResponse(authChallenge, peerChallenge, username, password, ntResponse))
++}
++
++// buildFailure builds an MS-CHAPv2 Failure body for a rejected authentication.
++// E=691 is ERROR_AUTHENTICATION_FAILURE.
++func buildFailure() []byte {
++	return []byte("E=691 R=0 C=00000000000000000000000000000000 V=3 M=Access denied")
++}
++
++// failureMessage extracts a human-readable reason from an MS-CHAPv2 Failure
++// body ("E=<code> R=<r> ... M=<message>"), for error reporting.
++func failureMessage(body []byte) string {
++	s := string(body)
++	if _, msg, ok := strings.Cut(s, "M="); ok {
++		return strings.TrimSpace(msg)
++	}
++	return strings.TrimSpace(s)
++}
+diff --git a/transport/raahsstp/internal/ppp/cp.go b/transport/raahsstp/internal/ppp/cp.go
+new file mode 100644
+index 0000000..cd2f589
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/cp.go
+@@ -0,0 +1,82 @@
++package ppp
++
++import "encoding/binary"
++
++// Control-protocol codes (RFC 1661 section 5), shared by LCP and IPCP.
++const (
++	codeConfigureRequest = 1
++	codeConfigureAck     = 2
++	codeConfigureNak     = 3
++	codeConfigureReject  = 4
++	codeTerminateRequest = 5
++	codeTerminateAck     = 6
++	codeEchoRequest      = 9
++	codeEchoReply        = 10
++)
++
++// cpPacket is a control-protocol packet: a code, an identifier that pairs a
++// reply with its request, and a body (the options for Configure-* packets).
++type cpPacket struct {
++	Code byte
++	ID   byte
++	Body []byte
++}
++
++// parseCP decodes a control-protocol packet, validating the length field
++// against the buffer.
++func parseCP(b []byte) (cpPacket, bool) {
++	if len(b) < 4 {
++		return cpPacket{}, false
++	}
++	length := int(binary.BigEndian.Uint16(b[2:4]))
++	if length < 4 || length > len(b) {
++		return cpPacket{}, false
++	}
++	return cpPacket{Code: b[0], ID: b[1], Body: b[4:length]}, true
++}
++
++// marshal encodes a control-protocol packet, filling in the length.
++func (p cpPacket) marshal() []byte {
++	out := make([]byte, 4+len(p.Body))
++	out[0] = p.Code
++	out[1] = p.ID
++	binary.BigEndian.PutUint16(out[2:4], uint16(len(out)))
++	copy(out[4:], p.Body)
++	return out
++}
++
++// option is one configuration option: a type and its value (the length octet is
++// implicit in the value's size when encoded).
++type option struct {
++	Type  byte
++	Value []byte
++}
++
++// parseOptions decodes a Configure-* option list. It returns false on a
++// malformed option (a length that runs off the end or is under the 2-octet
++// header).
++func parseOptions(b []byte) ([]option, bool) {
++	var opts []option
++	for len(b) > 0 {
++		if len(b) < 2 {
++			return nil, false
++		}
++		length := int(b[1])
++		if length < 2 || length > len(b) {
++			return nil, false
++		}
++		opts = append(opts, option{Type: b[0], Value: append([]byte(nil), b[2:length]...)})
++		b = b[length:]
++	}
++	return opts, true
++}
++
++// marshalOptions encodes an option list with each option's length octet.
++func marshalOptions(opts []option) []byte {
++	var out []byte
++	for _, o := range opts {
++		out = append(out, o.Type, byte(2+len(o.Value)))
++		out = append(out, o.Value...)
++	}
++	return out
++}
+diff --git a/transport/raahsstp/internal/ppp/frame.go b/transport/raahsstp/internal/ppp/frame.go
+new file mode 100644
+index 0000000..c3889f1
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/frame.go
+@@ -0,0 +1,79 @@
++// Package ppp is a minimal PPP implementation for tunnelling IP over a datagram
++// transport — the link SSTP carries inside its data packets. It provides both
++// roles: the client (Session) does LCP link setup, MS-CHAPv2 authentication and
++// IPCP to learn its assigned address and DNS; the server (ServerSession) is the
++// authenticator — it opens LCP requiring MS-CHAPv2, challenges and verifies the
++// client, and assigns the address over IPCP. It is transport-neutral (it sends
++// and receives PPP frames through a Transport the caller supplies), so L2TP could
++// drive it too.
++//
++// The framing follows RFC 1661, the control-protocol option format is shared by
++// LCP (RFC 1661) and IPCP (RFC 1332), and authentication is MS-CHAPv2 (RFC 2759)
++// via the internal/mschap package. There is no async-HDLC layer: the transport
++// delimits frames, so a frame here is just the protocol number and its payload.
++package ppp
++
++// PPP protocol numbers (RFC 1661 and the "PPP DLL Protocol Numbers" registry).
++const (
++	ProtocolIP     = 0x0021
++	ProtocolIPCP   = 0x8021
++	ProtocolIPv6CP = 0x8057
++	ProtocolLCP    = 0xc021
++	ProtocolCHAP   = 0xc223
++)
++
++// PPP HDLC address and control octets. Over SSTP there is no real HDLC layer,
++// but Windows brackets each frame with these two octets unless Address-and-
++// Control-Field-Compression was negotiated, so frames are parsed tolerant of
++// their presence and always sent with them.
++const (
++	hdlcAddress = 0xff
++	hdlcControl = 0x03
++)
++
++// frameHeaderLen is the address/control pair plus the 16-bit protocol number
++// that opens every frame encodeFrame writes.
++const frameHeaderLen = 4
++
++// putFrameHeader writes the fixed prefix of a PPP frame into the front of b,
++// which must have room for frameHeaderLen octets.
++func putFrameHeader(b []byte, protocol uint16) {
++	b[0] = hdlcAddress
++	b[1] = hdlcControl
++	b[2] = byte(protocol >> 8)
++	b[3] = byte(protocol)
++}
++
++// encodeFrame builds a PPP frame: the HDLC address/control octets, the 16-bit
++// protocol number, then the payload. The address/control pair is always sent
++// (we never negotiate ACFC), which every server accepts.
++func encodeFrame(protocol uint16, payload []byte) []byte {
++	out := make([]byte, frameHeaderLen+len(payload))
++	putFrameHeader(out, protocol)
++	copy(out[frameHeaderLen:], payload)
++	return out
++}
++
++// decodeFrame parses a received PPP frame into its protocol and payload,
++// tolerating an optional leading address/control pair (ACFC) and a compressed
++// single-octet protocol (PFC). It returns false if the frame is too short to
++// carry a protocol number.
++func decodeFrame(frame []byte) (protocol uint16, payload []byte, ok bool) {
++	b := frame
++	// Strip the address/control pair if present.
++	if len(b) >= 2 && b[0] == hdlcAddress && b[1] == hdlcControl {
++		b = b[2:]
++	}
++	if len(b) == 0 {
++		return 0, nil, false
++	}
++	// A PPP protocol number is odd in its least significant octet. With Protocol-
++	// Field-Compression a value below 256 is sent as a single (odd) octet.
++	if b[0]&1 == 1 {
++		return uint16(b[0]), b[1:], true
++	}
++	if len(b) < 2 {
++		return 0, nil, false
++	}
++	return uint16(b[0])<<8 | uint16(b[1]), b[2:], true
++}
+diff --git a/transport/raahsstp/internal/ppp/fuzz_test.go b/transport/raahsstp/internal/ppp/fuzz_test.go
+new file mode 100644
+index 0000000..19f2697
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/fuzz_test.go
+@@ -0,0 +1,43 @@
++package ppp
++
++import "testing"
++
++// Fuzz targets for the PPP control-protocol codec.
++//
++// LCP and IPCP options are parsed from whatever the peer sends, and on the
++// server side that happens before authentication completes — a client can send
++// a Configure-Request before it has proved anything. The option walk is
++// length-prefixed and therefore the usual hazard.
++
++func FuzzParseCP(f *testing.F) {
++	f.Add([]byte{})
++	f.Add([]byte{0x01, 0x01, 0x00, 0x04})
++
++	f.Fuzz(func(t *testing.T, data []byte) {
++		pkt, ok := parseCP(data)
++		if !ok {
++			return
++		}
++		_, _ = parseOptions(pkt.Body)
++	})
++}
++
++func FuzzParseOptions(f *testing.F) {
++	f.Add([]byte{})
++	f.Add([]byte{0x01, 0x04, 0x05, 0xd4})
++
++	f.Fuzz(func(t *testing.T, data []byte) {
++		_, _ = parseOptions(data)
++	})
++}
++
++// The MS-CHAPv2 bodies are parsed on both roles before the exchange completes.
++func FuzzParseCHAP(f *testing.F) {
++	f.Add([]byte{})
++	f.Add(make([]byte, 49))
++
++	f.Fuzz(func(t *testing.T, data []byte) {
++		_, _, _ = parseChallenge(data)
++		_, _, _, _ = parseResponse(data)
++	})
++}
+diff --git a/transport/raahsstp/internal/ppp/ipv6cp.go b/transport/raahsstp/internal/ppp/ipv6cp.go
+new file mode 100644
+index 0000000..f4a9da3
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/ipv6cp.go
+@@ -0,0 +1,219 @@
++package ppp
++
++import (
++	"crypto/rand"
++	"errors"
++	"time"
++)
++
++// IPv6CP (RFC 5072) is IPv6's Network Control Protocol: a Configuration
++// Protocol per RFC 1661, exchanging the Interface-Identifier option instead of
++// addresses. Each side proposes the 64-bit identifier it will use on the link,
++// from which it forms its own address (usually fe80:: plus the IID); no
++// addresses or DNS change hands.
++//
++// No server support is assumed. SoftEther and most SSTP deployments never
++// answer IPv6CP, so the client asks, and if the peer stays silent through a
++// small request budget — on a reliable transport silence means "not
++// implemented", not "packet lost" — the negotiation is abandoned and the link
++// comes up carrying IPv4 alone, exactly as it did before IPv6CP existed. A
++// Configure-Reject of the Interface-Identifier drops the option and
++// re-requests (RFC 1661 section 6.3), which lands in the same place: an
++// IPv4-only link, reported to the caller with no IPv6 identifiers. SetIPv6Strict
++// turns either outcome into a dead link instead.
++
++// optInterfaceIdentifier is IPv6CP's only option type (RFC 5072 section 5).
++const optInterfaceIdentifier = 1
++
++// ipv6IIDLen is the length in bytes of an Interface-Identifier.
++const ipv6IIDLen = 8
++
++// ipv6CPRestartInterval and maxIPv6Configure bound the IPv6CP Configure-Request
++// budget. They are deliberately tighter than LCP's and IPCP's (restart.go):
++// those retransmit for L2TP's unreliable carrier, while IPv6CP only ever runs
++// against a server that answers — one that does not should cost the link a
++// moment, not the restartInterval x maxConfigure stall. The interval is a var
++// so tests can shrink it.
++var (
++	ipv6CPRestartInterval = time.Second
++	maxIPv6Configure      = 3
++)
++
++// ErrIPv6Negotiation reports a link configured strict about IPv6 whose IPv6CP
++// negotiation did not complete — the peer rejected the option or never
++// answered. It satisfies errors.Is, so callers can separate "the server has no
++// IPv6" from a transport fault.
++var ErrIPv6Negotiation = errors.New("ppp: IPv6CP negotiation did not complete")
++
++// randomIID returns a locally assigned interface identifier: random bytes with
++// the universal/local bit set and the group bit cleared, as RFC 5072 section
++// 5.7 requires of a software-generated IID.
++func randomIID() []byte {
++	var iid [ipv6IIDLen]byte
++	_, _ = rand.Read(iid[:])
++	iid[0] |= 0x02 // universal/local: this identifier is locally assigned
++	iid[0] &= 0xfe // group bit clear: it names an interface, not a group
++	return iid[:]
++}
++
++// isZeroIID reports whether iid is absent or all zeros — RFC 5072's "I have no
++// interface identifier, suggest one".
++func isZeroIID(iid []byte) bool {
++	for _, b := range iid {
++		if b != 0 {
++			return false
++		}
++	}
++	return true
++}
++
++// startIPv6CP opens IPv6CP with this side's interface identifier, generating
++// one if the peer's early requests have not already forced the choice.
++func (s *Session) startIPv6CP() {
++	if len(s.reqIID) != ipv6IIDLen {
++		s.reqIID = randomIID()
++	}
++	s.sendIPv6CPConfigReq()
++}
++
++func (s *Session) sendIPv6CPConfigReq() {
++	var opts []option
++	// A rejected-and-dropped IID (see dropRejectedIPv6CP) leaves nothing to
++	// request; the bare Configure-Request is RFC 1661's "no options" form.
++	if len(s.reqIID) == ipv6IIDLen {
++		opts = append(opts, option{Type: optInterfaceIdentifier, Value: s.reqIID})
++	}
++	s.ipv6ReqID = s.nextID()
++	s.ipv6ConfigReq = cpPacket{Code: codeConfigureRequest, ID: s.ipv6ReqID, Body: marshalOptions(opts)}.marshal()
++	s.resendIPv6CPConfigReq()
++}
++
++// resendIPv6CPConfigReq (re)transmits the outstanding IPv6CP Configure-Request
++// and re-arms its (short) Restart timer, reusing the original identifier.
++func (s *Session) resendIPv6CPConfigReq() {
++	s.send(ProtocolIPv6CP, s.ipv6ConfigReq)
++	s.ipv6Restart.armCustom(ipv6CPRestartInterval, maxIPv6Configure, s.withLock, s.resendIPv6CPConfigReq, func() {
++		s.ipv6GiveUpLocked()
++	})
++}
++
++// handleIPv6CP processes one inbound IPv6CP packet. Frames arriving while
++// IPv6CP is disabled are ignored rather than rejected: a client that does not
++// implement an NCP simply does not answer it, and the peer's own budget ends
++// the exchange.
++func (s *Session) handleIPv6CP(payload []byte) {
++	if !s.ipv6Enabled {
++		return
++	}
++	pkt, ok := parseCP(payload)
++	if !ok {
++		return
++	}
++	// Any reply keeps the IPv6CP request budget fresh, as for IPCP.
++	s.ipv6Restart.alive()
++	switch pkt.Code {
++	case codeConfigureRequest:
++		// Answered in any post-auth phase: a peer that opens IPv6CP while IPCP
++		// is still settling gets its request acked and its identifier recorded,
++		// and the link picks both up when IPv6CP becomes the active phase.
++		s.handleIPv6CPConfigReq(pkt)
++	case codeConfigureAck:
++		if pkt.ID == s.ipv6ReqID {
++			s.ipv6Restart.stop()
++			s.ipv6LocalOpen = true
++			s.maybeIPv6Up()
++		}
++	case codeConfigureNak:
++		// The peer suggests an identifier of its own choosing; adopting it is
++		// how a server that wants to assign ours steers the exchange (the same
++		// convergence IPCP uses for addresses).
++		if s.phase == phaseIPv6CP && pkt.ID == s.ipv6ReqID {
++			s.adoptIPv6CPValues(pkt.Body)
++			s.sendIPv6CPConfigReq()
++		}
++	case codeConfigureReject:
++		if s.phase == phaseIPv6CP && pkt.ID == s.ipv6ReqID {
++			s.dropRejectedIPv6CP(pkt.Body)
++			s.sendIPv6CPConfigReq()
++		}
++	}
++}
++
++// handleIPv6CPConfigReq answers the peer's IPv6CP Configure-Request. An
++// all-zero (or missing) identifier is the peer asking to be suggested one, so
++// it draws a Configure-Nak carrying ours; a usable identifier is recorded as
++// the peer's and acked verbatim.
++func (s *Session) handleIPv6CPConfigReq(pkt cpPacket) {
++	opts, ok := parseOptions(pkt.Body)
++	if !ok {
++		return
++	}
++	var iid []byte
++	for _, o := range opts {
++		if o.Type == optInterfaceIdentifier && len(o.Value) == ipv6IIDLen {
++			iid = append([]byte(nil), o.Value...)
++			break
++		}
++	}
++	if isZeroIID(iid) {
++		if len(s.reqIID) != ipv6IIDLen {
++			s.reqIID = randomIID()
++		}
++		nak := marshalOptions([]option{{Type: optInterfaceIdentifier, Value: s.reqIID}})
++		s.send(ProtocolIPv6CP, cpPacket{Code: codeConfigureNak, ID: pkt.ID, Body: nak}.marshal())
++		return
++	}
++	s.peerIID = iid
++	s.send(ProtocolIPv6CP, cpPacket{Code: codeConfigureAck, ID: pkt.ID, Body: pkt.Body}.marshal())
++	s.ipv6RemoteOpen = true
++	s.maybeIPv6Up()
++}
++
++// adoptIPv6CPValues takes the interface identifier the peer suggested in a
++// Configure-Nak and resubmits it as ours, mirroring adoptIPCPValues.
++func (s *Session) adoptIPv6CPValues(body []byte) {
++	opts, ok := parseOptions(body)
++	if !ok {
++		return
++	}
++	for _, o := range opts {
++		if o.Type == optInterfaceIdentifier && len(o.Value) == ipv6IIDLen && !isZeroIID(o.Value) {
++			s.reqIID = append([]byte(nil), o.Value...)
++		}
++	}
++}
++
++// dropRejectedIPv6CP removes options the peer refused to accept. The only
++// IPv6CP option is the Interface-Identifier, so dropping it leaves a bare
++// request: if that is acked the exchange "completes" with no identifiers and
++// the link comes up without IPv6 (or fails, when strict).
++func (s *Session) dropRejectedIPv6CP(body []byte) {
++	opts, ok := parseOptions(body)
++	if !ok {
++		return
++	}
++	for _, o := range opts {
++		if o.Type == optInterfaceIdentifier {
++			s.reqIID = nil
++		}
++	}
++}
++
++func (s *Session) maybeIPv6Up() {
++	if s.phase != phaseIPv6CP || !s.ipv6LocalOpen || !s.ipv6RemoteOpen {
++		return
++	}
++	s.bringUpLocked()
++}
++
++// ipv6GiveUpLocked abandons IPv6CP once its request budget is spent: on a
++// reliable transport a peer that never answered the first request does not
++// implement the protocol (SoftEther's case), so the link comes up IPv4-only
++// unless strict — bringUpLocked owns that verdict.
++func (s *Session) ipv6GiveUpLocked() {
++	if s.phase != phaseIPv6CP {
++		return
++	}
++	s.ipv6Restart.stop()
++	s.bringUpLocked()
++}
+diff --git a/transport/raahsstp/internal/ppp/ipv6cp_test.go b/transport/raahsstp/internal/ppp/ipv6cp_test.go
+new file mode 100644
+index 0000000..0fdfc6b
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/ipv6cp_test.go
+@@ -0,0 +1,472 @@
++package ppp
++
++import (
++	"bytes"
++	"errors"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/mschap"
++)
++
++// ipv6Handler records the session's events and signals NetworkUp/Closed on
++// channels, so tests can wait without racing the Restart timer, which fires on
++// its own goroutine.
++type ipv6Handler struct {
++	mu       sync.Mutex
++	cfg      IPConfig
++	err      error
++	ups      int
++	upCh     chan struct{}
++	closedCh chan struct{}
++}
++
++func newIPv6Handler() *ipv6Handler {
++	return &ipv6Handler{
++		upCh:     make(chan struct{}, 1),
++		closedCh: make(chan struct{}, 1),
++	}
++}
++
++func (h *ipv6Handler) Authenticated(nt [mschap.NTResponseLen]byte) {}
++
++func (h *ipv6Handler) NetworkUp(cfg IPConfig) {
++	h.mu.Lock()
++	h.cfg = cfg
++	h.ups++
++	h.mu.Unlock()
++	select {
++	case h.upCh <- struct{}{}:
++	default:
++	}
++}
++
++func (h *ipv6Handler) Closed(err error) {
++	h.mu.Lock()
++	if h.err == nil {
++		h.err = err
++	}
++	h.mu.Unlock()
++	select {
++	case h.closedCh <- struct{}{}:
++	default:
++	}
++}
++
++func (h *ipv6Handler) config() IPConfig {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	return h.cfg
++}
++
++func (h *ipv6Handler) closed() error {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	return h.err
++}
++
++func (h *ipv6Handler) upCount() int {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	return h.ups
++}
++
++// waitUp blocks until the link reports up, failing the test if it closes or
++// stalls instead.
++func (h *ipv6Handler) waitUp(t *testing.T) {
++	t.Helper()
++	select {
++	case <-h.upCh:
++	case <-h.closedCh:
++		t.Fatalf("link closed instead of coming up: %v", h.closed())
++	case <-time.After(5 * time.Second):
++		t.Fatal("timed out waiting for NetworkUp")
++	}
++}
++
++// runToIPv6Phase drives the scripted server through LCP, MS-CHAPv2 and IPCP
++// up to the point where IPv6CP starts. On return, with SetIPv6(true) the link
++// is in the IPv6CP phase and the client's IPv6CP Configure-Request is the most
++// recent frame it sent.
++func runToIPv6Phase(t *testing.T, s *Session, tr *captureTransport) {
++	t.Helper()
++	const username, password = "User", "pass"
++
++	s.Start()
++	req := tr.lastCP(t, ProtocolLCP)
++	deliver(s, ProtocolLCP, codeConfigureAck, req.ID, req.Body)
++	deliver(s, ProtocolLCP, codeConfigureRequest, 1, marshalOptions([]option{
++		{Type: optMRU, Value: []byte{0x05, 0xdc}},
++		{Type: optAuthProto, Value: authMSCHAPv2},
++	}))
++
++	var authCh [16]byte
++	for i := range authCh {
++		authCh[i] = byte(i + 1)
++	}
++	deliver(s, ProtocolCHAP, chapChallenge, 2, append([]byte{16}, authCh[:]...))
++	resp := tr.lastCP(t, ProtocolCHAP)
++	var peerCh [16]byte
++	var ntResp [mschap.NTResponseLen]byte
++	copy(peerCh[:], resp.Body[1:17])
++	copy(ntResp[:], resp.Body[25:49])
++	authString := mschap.AuthenticatorResponse(authCh, peerCh, username, password, ntResp)
++	deliver(s, ProtocolCHAP, chapSuccess, 2, []byte(authString+" M=Welcome"))
++
++	ipcpReq := tr.lastCP(t, ProtocolIPCP)
++	nak := marshalOptions([]option{
++		{Type: optIPAddress, Value: []byte{10, 0, 0, 5}},
++		{Type: optPrimaryDNS, Value: []byte{8, 8, 8, 8}},
++	})
++	deliver(s, ProtocolIPCP, codeConfigureNak, ipcpReq.ID, nak)
++	ipcpReq2 := tr.lastCP(t, ProtocolIPCP)
++	deliver(s, ProtocolIPCP, codeConfigureAck, ipcpReq2.ID, ipcpReq2.Body)
++	deliver(s, ProtocolIPCP, codeConfigureRequest, 20, marshalOptions([]option{
++		{Type: optIPAddress, Value: []byte{10, 0, 0, 1}},
++	}))
++}
++
++// fastIPv6Budget shrinks the IPv6CP request budget so a silent peer's give-up
++// is observable in a test.
++func fastIPv6Budget(t *testing.T) {
++	t.Helper()
++	old := ipv6CPRestartInterval
++	ipv6CPRestartInterval = 20 * time.Millisecond
++	t.Cleanup(func() { ipv6CPRestartInterval = old })
++}
++
++// countIPv6CP frames the client has sent.
++func countIPv6CP(tr *captureTransport) int {
++	n := 0
++	for _, f := range tr.frames {
++		if proto, _, ok := decodeFrame(f); ok && proto == ProtocolIPv6CP {
++			n++
++		}
++	}
++	return n
++}
++
++var testPeerIID = []byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01}
++
++// TestIPv6CPCodec covers the IPv6CP packet and option encoding: a Configure-
++// Request carrying one Interface-Identifier round-trips through marshal and
++// parse, and a truncated packet is rejected rather than misread.
++func TestIPv6CPCodec(t *testing.T) {
++	iid := []byte{0x02, 1, 2, 3, 4, 5, 6, 7}
++	pkt := cpPacket{Code: codeConfigureRequest, ID: 7, Body: marshalOptions([]option{{Type: optInterfaceIdentifier, Value: iid}})}
++	wire := encodeFrame(ProtocolIPv6CP, pkt.marshal())
++
++	proto, payload, ok := decodeFrame(wire)
++	if !ok || proto != ProtocolIPv6CP {
++		t.Fatalf("frame protocol = %#x, want %#x", proto, ProtocolIPv6CP)
++	}
++	got, ok := parseCP(payload)
++	if !ok || got.Code != codeConfigureRequest || got.ID != 7 {
++		t.Fatalf("parseCP = %+v ok=%v", got, ok)
++	}
++	opts, ok := parseOptions(got.Body)
++	if !ok || len(opts) != 1 || opts[0].Type != optInterfaceIdentifier || !bytes.Equal(opts[0].Value, iid) {
++		t.Fatalf("options = %+v, want one Interface-Identifier %x", opts, iid)
++	}
++	// A length that runs off the end of the buffer is malformed.
++	if _, ok := parseCP(payload[:len(payload)-1]); ok {
++		t.Error("parseCP accepted a truncated IPv6CP packet")
++	}
++}
++
++// TestRandomIID checks the locally generated identifier: 8 octets, non-zero,
++// universal/local bit set and group bit clear per RFC 5072 section 5.7, and
++// different every time.
++func TestRandomIID(t *testing.T) {
++	seen := make(map[string]bool)
++	for i := 0; i < 100; i++ {
++		iid := randomIID()
++		if len(iid) != ipv6IIDLen {
++			t.Fatalf("IID length = %d, want %d", len(iid), ipv6IIDLen)
++		}
++		if isZeroIID(iid) {
++			t.Fatal("IID is all zeros")
++		}
++		if iid[0]&0x02 == 0 {
++			t.Error("universal/local bit not set")
++		}
++		if iid[0]&0x01 != 0 {
++			t.Error("group bit set")
++		}
++		if seen[string(iid)] {
++			t.Fatal("duplicate IID across 100 draws")
++		}
++		seen[string(iid)] = true
++	}
++}
++
++// TestIPv6CPNegotiation is the happy path: the client proposes a random
++// identifier, adopts the server's Configure-Nak suggestion, and the link comes
++// up with both IIDs and the IPv4 configuration intact.
++func TestIPv6CPNegotiation(t *testing.T) {
++	tr := &captureTransport{}
++	h := newIPv6Handler()
++	s := New("User", "pass", tr, h)
++	s.SetIPv6(true)
++	runToIPv6Phase(t, s, tr)
++
++	if h.upCount() != 0 {
++		t.Fatal("link came up before IPv6CP finished")
++	}
++
++	// The client opens IPv6CP with a usable, locally assigned identifier.
++	req := tr.lastCP(t, ProtocolIPv6CP)
++	if req.Code != codeConfigureRequest {
++		t.Fatalf("IPv6CP code = %d, want Configure-Request", req.Code)
++	}
++	opts, ok := parseOptions(req.Body)
++	if !ok || len(opts) != 1 || opts[0].Type != optInterfaceIdentifier || len(opts[0].Value) != ipv6IIDLen {
++		t.Fatalf("IPv6CP request body = %x, want one 8-octet Interface-Identifier", req.Body)
++	}
++	if isZeroIID(opts[0].Value) {
++		t.Error("proposed IID is all zeros")
++	}
++	if opts[0].Value[0]&0x02 == 0 || opts[0].Value[0]&0x01 != 0 {
++		t.Errorf("proposed IID %x is not a unicast locally assigned identifier", opts[0].Value)
++	}
++
++	// The server Naks with a suggestion of its own; the client must adopt it.
++	suggestion := []byte{0x02, 0, 0, 0, 0, 0, 0, 1}
++	nakBody := marshalOptions([]option{{Type: optInterfaceIdentifier, Value: suggestion}})
++	deliver(s, ProtocolIPv6CP, codeConfigureNak, req.ID, nakBody)
++	resent := tr.lastCP(t, ProtocolIPv6CP)
++	if resent.Code != codeConfigureRequest {
++		t.Fatalf("after a Nak the client must re-request, got code %d", resent.Code)
++	}
++	ropts, ok := parseOptions(resent.Body)
++	if !ok || len(ropts) != 1 || !bytes.Equal(ropts[0].Value, suggestion) {
++		t.Fatalf("resent IID = %x, want the server's suggestion %x", ropts, suggestion)
++	}
++	deliver(s, ProtocolIPv6CP, codeConfigureAck, resent.ID, resent.Body)
++
++	// The server opens its own side with a usable identifier and the link
++	// comes up with both.
++	deliver(s, ProtocolIPv6CP, codeConfigureRequest, 30, marshalOptions([]option{
++		{Type: optInterfaceIdentifier, Value: testPeerIID},
++	}))
++	ack := tr.lastCP(t, ProtocolIPv6CP)
++	if ack.Code != codeConfigureAck || ack.ID != 30 {
++		t.Fatalf("expected IPv6CP Ack for the server's request, got code %d id %d", ack.Code, ack.ID)
++	}
++
++	h.waitUp(t)
++	cfg := h.config()
++	if !bytes.Equal(cfg.LocalIP6, suggestion) {
++		t.Errorf("LocalIP6 = %x, want the adopted suggestion %x", cfg.LocalIP6, suggestion)
++	}
++	if !bytes.Equal(cfg.PeerIP6, testPeerIID) {
++		t.Errorf("PeerIP6 = %x, want %x", cfg.PeerIP6, testPeerIID)
++	}
++	if !cfg.LocalIP.Equal(net.IPv4(10, 0, 0, 5)) || !cfg.PeerIP.Equal(net.IPv4(10, 0, 0, 1)) {
++		t.Errorf("IPv4 addresses lost: local %v peer %v", cfg.LocalIP, cfg.PeerIP)
++	}
++	if len(cfg.DNS) != 1 || !cfg.DNS[0].Equal(net.IPv4(8, 8, 8, 8)) {
++		t.Errorf("DNS = %v, want [8.8.8.8]", cfg.DNS)
++	}
++	if err := h.closed(); err != nil {
++		t.Errorf("unexpected Closed(%v)", err)
++	}
++}
++
++// TestIPv6CPRejectDegradesToIPv4: a server that rejects the Interface-
++// Identifier gets a bare re-request (RFC 1661 section 6.3); once both sides
++// open anyway the link comes up on IPv4 with no IPv6 identifiers — graceful
++// degradation, which is the SoftEther story.
++func TestIPv6CPRejectDegradesToIPv4(t *testing.T) {
++	tr := &captureTransport{}
++	h := newIPv6Handler()
++	s := New("User", "pass", tr, h)
++	s.SetIPv6(true)
++	runToIPv6Phase(t, s, tr)
++
++	req := tr.lastCP(t, ProtocolIPv6CP)
++	deliver(s, ProtocolIPv6CP, codeConfigureReject, req.ID, req.Body)
++
++	resent := tr.lastCP(t, ProtocolIPv6CP)
++	if resent.Code != codeConfigureRequest {
++		t.Fatalf("after a Reject the client must re-request, got code %d", resent.Code)
++	}
++	ropts, ok := parseOptions(resent.Body)
++	if !ok || len(ropts) != 0 {
++		t.Fatalf("after a Reject the IID must be dropped, got body %x", resent.Body)
++	}
++	deliver(s, ProtocolIPv6CP, codeConfigureAck, resent.ID, resent.Body)
++	deliver(s, ProtocolIPv6CP, codeConfigureRequest, 30, marshalOptions([]option{
++		{Type: optInterfaceIdentifier, Value: testPeerIID},
++	}))
++
++	h.waitUp(t)
++	cfg := h.config()
++	if cfg.LocalIP6 != nil || cfg.PeerIP6 != nil {
++		t.Errorf("link negotiated IPv6 despite a rejected IID: local %v peer %v", cfg.LocalIP6, cfg.PeerIP6)
++	}
++	if !cfg.LocalIP.Equal(net.IPv4(10, 0, 0, 5)) {
++		t.Errorf("IPv4 addressing lost: %v", cfg.LocalIP)
++	}
++	if err := h.closed(); err != nil {
++		t.Errorf("unexpected Closed(%v)", err)
++	}
++}
++
++// TestIPv6CPNaksAllZeroPeerSuggestion: RFC 5072 section 5 — a peer that
++// requests with an all-zero identifier is asking to be suggested one, so the
++// client Configure-Naks with its own instead of acking a peer with no
++// identifier on the link.
++func TestIPv6CPNaksAllZeroPeerSuggestion(t *testing.T) {
++	tr := &captureTransport{}
++	h := newIPv6Handler()
++	s := New("User", "pass", tr, h)
++	s.SetIPv6(true)
++	runToIPv6Phase(t, s, tr)
++
++	req := tr.lastCP(t, ProtocolIPv6CP)
++	ropts, ok := parseOptions(req.Body)
++	if !ok || len(ropts) != 1 {
++		t.Fatalf("IPv6CP request body = %x, want one option", req.Body)
++	}
++	ours := append([]byte(nil), ropts[0].Value...)
++
++	deliver(s, ProtocolIPv6CP, codeConfigureRequest, 30, marshalOptions([]option{
++		{Type: optInterfaceIdentifier, Value: make([]byte, ipv6IIDLen)},
++	}))
++	nak := tr.lastCP(t, ProtocolIPv6CP)
++	if nak.Code != codeConfigureNak || nak.ID != 30 {
++		t.Fatalf("expected Configure-Nak for the all-zero request, got code %d id %d", nak.Code, nak.ID)
++	}
++	nopts, ok := parseOptions(nak.Body)
++	if !ok || len(nopts) != 1 || isZeroIID(nopts[0].Value) {
++		t.Fatalf("Nak must suggest a usable IID, got body %x", nak.Body)
++	}
++	if !bytes.Equal(nopts[0].Value, ours) {
++		t.Errorf("suggestion = %x, want our own IID %x", nopts[0].Value, ours)
++	}
++
++	// With real identifiers on both sides the link comes up negotiated.
++	deliver(s, ProtocolIPv6CP, codeConfigureAck, req.ID, req.Body)
++	deliver(s, ProtocolIPv6CP, codeConfigureRequest, 31, marshalOptions([]option{
++		{Type: optInterfaceIdentifier, Value: testPeerIID},
++	}))
++	h.waitUp(t)
++	cfg := h.config()
++	if !bytes.Equal(cfg.LocalIP6, ours) || !bytes.Equal(cfg.PeerIP6, testPeerIID) {
++		t.Errorf("IPv6 identifiers = local %x peer %x, want %x / %x", cfg.LocalIP6, cfg.PeerIP6, ours, testPeerIID)
++	}
++}
++
++// TestIPv6CPSilentServerDegrades: a peer that never answers IPv6CP does not
++// implement it, so the client gives up after its request budget and the link
++// comes up on IPv4. The requests are retransmitted within the budget first.
++func TestIPv6CPSilentServerDegrades(t *testing.T) {
++	fastIPv6Budget(t)
++	tr := &captureTransport{}
++	h := newIPv6Handler()
++	s := New("User", "pass", tr, h)
++	s.SetIPv6(true)
++	runToIPv6Phase(t, s, tr)
++
++	h.waitUp(t)
++	if got := countIPv6CP(tr); got != maxIPv6Configure {
++		t.Errorf("IPv6CP requests sent = %d, want the full budget of %d", got, maxIPv6Configure)
++	}
++	cfg := h.config()
++	if cfg.LocalIP6 != nil || cfg.PeerIP6 != nil {
++		t.Errorf("link negotiated IPv6 against a silent peer: local %v peer %v", cfg.LocalIP6, cfg.PeerIP6)
++	}
++	if !cfg.LocalIP.Equal(net.IPv4(10, 0, 0, 5)) {
++		t.Errorf("IPv4 addressing lost: %v", cfg.LocalIP)
++	}
++	if err := h.closed(); err != nil {
++		t.Errorf("unexpected Closed(%v)", err)
++	}
++}
++
++// TestIPv6CPStrictRejectFailsLink: with SetIPv6Strict the same rejection that
++// degrades above kills the link instead — the caller demanded IPv6.
++func TestIPv6CPStrictRejectFailsLink(t *testing.T) {
++	tr := &captureTransport{}
++	h := newIPv6Handler()
++	s := New("User", "pass", tr, h)
++	s.SetIPv6(true)
++	s.SetIPv6Strict(true)
++	runToIPv6Phase(t, s, tr)
++
++	req := tr.lastCP(t, ProtocolIPv6CP)
++	deliver(s, ProtocolIPv6CP, codeConfigureReject, req.ID, req.Body)
++	resent := tr.lastCP(t, ProtocolIPv6CP)
++	deliver(s, ProtocolIPv6CP, codeConfigureAck, resent.ID, resent.Body)
++	deliver(s, ProtocolIPv6CP, codeConfigureRequest, 30, marshalOptions([]option{
++		{Type: optInterfaceIdentifier, Value: testPeerIID},
++	}))
++
++	select {
++	case <-h.upCh:
++		t.Fatal("strict link came up without a negotiated IID")
++	default:
++	}
++	if err := h.closed(); !errors.Is(err, ErrIPv6Negotiation) {
++		t.Fatalf("Closed error = %v, want one satisfying errors.Is(err, ErrIPv6Negotiation)", err)
++	}
++	if h.upCount() != 0 {
++		t.Error("NetworkUp fired on a strict link that failed IPv6CP")
++	}
++}
++
++// TestIPv6CPStrictSilentServerFailsLink: silence is also a failed IPv6
++// negotiation when the link is strict.
++func TestIPv6CPStrictSilentServerFailsLink(t *testing.T) {
++	fastIPv6Budget(t)
++	tr := &captureTransport{}
++	h := newIPv6Handler()
++	s := New("User", "pass", tr, h)
++	s.SetIPv6(true)
++	s.SetIPv6Strict(true)
++	runToIPv6Phase(t, s, tr)
++
++	select {
++	case <-h.closedCh:
++	case <-time.After(5 * time.Second):
++		t.Fatal("timed out waiting for the strict link to fail")
++	}
++	if err := h.closed(); !errors.Is(err, ErrIPv6Negotiation) {
++		t.Fatalf("Closed error = %v, want ErrIPv6Negotiation", err)
++	}
++	if h.upCount() != 0 {
++		t.Error("NetworkUp fired on a strict link that failed IPv6CP")
++	}
++}
++
++// TestIPv6DisabledIgnoresIPv6CPFrames pins the default: without SetIPv6 the
++// link is exactly the IPv4 link it always was — up as soon as IPCP settles,
++// and IPv6CP frames from the server are ignored, not answered.
++func TestIPv6DisabledIgnoresIPv6CPFrames(t *testing.T) {
++	tr := &captureTransport{}
++	h := newIPv6Handler()
++	s := New("User", "pass", tr, h)
++	runToIPv6Phase(t, s, tr)
++
++	h.waitUp(t)
++	sent := len(tr.frames)
++	deliver(s, ProtocolIPv6CP, codeConfigureRequest, 40, marshalOptions([]option{
++		{Type: optInterfaceIdentifier, Value: testPeerIID},
++	}))
++	if len(tr.frames) != sent {
++		t.Errorf("client answered IPv6CP while disabled (%d extra frames)", len(tr.frames)-sent)
++	}
++	if got := countIPv6CP(tr); got != 0 {
++		t.Errorf("client sent %d IPv6CP frames while disabled", got)
++	}
++	cfg := h.config()
++	if cfg.LocalIP6 != nil || cfg.PeerIP6 != nil {
++		t.Errorf("disabled link reported IPv6: %v / %v", cfg.LocalIP6, cfg.PeerIP6)
++	}
++	if !cfg.LocalIP.Equal(net.IPv4(10, 0, 0, 5)) {
++		t.Errorf("IPv4 addressing wrong: %v", cfg.LocalIP)
++	}
++}
+diff --git a/transport/raahsstp/internal/ppp/noauth_test.go b/transport/raahsstp/internal/ppp/noauth_test.go
+new file mode 100644
+index 0000000..78421af
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/noauth_test.go
+@@ -0,0 +1,75 @@
++package ppp
++
++import (
++	"net"
++	"testing"
++)
++
++// A NoAuth server and a client that carries no credentials must bring the link
++// up with LCP and IPCP alone -- no CHAP challenge, no MS-CHAPv2 -- and the client
++// must still receive its assigned address. This is the Fortinet path, where the
++// carrier authenticated before PPP ran.
++func TestNoAuthHandshake(t *testing.T) {
++	w := &wire{}
++
++	clientH := &recordHandler{}
++	// No username or password: the client authenticates nowhere at the PPP layer.
++	client := New("", "", w.clientTransport(), clientH)
++
++	serverH := &serverRecordHandler{}
++	server := NewServer(ServerConfig{
++		NoAuth:   true,
++		ClientIP: net.IPv4(10, 20, 30, 2),
++		ServerIP: net.IPv4(10, 20, 30, 1),
++		DNS:      []net.IP{net.IPv4(1, 1, 1, 1)},
++	}, w.serverTransport(), serverH)
++
++	client.Start()
++	server.Start()
++	w.drive(client, server)
++
++	if serverH.authed {
++		t.Error("server ran a CHAP exchange despite NoAuth")
++	}
++	if clientH.authed {
++		t.Error("client ran a CHAP exchange despite no auth being requested")
++	}
++	if !serverH.up || !clientH.up {
++		t.Fatalf("network did not come up (server=%v client=%v)", serverH.up, clientH.up)
++	}
++	if !clientH.cfg.LocalIP.Equal(net.IPv4(10, 20, 30, 2)) {
++		t.Errorf("client assigned %v, want 10.20.30.2", clientH.cfg.LocalIP)
++	}
++	if len(clientH.cfg.DNS) != 1 || !clientH.cfg.DNS[0].Equal(net.IPv4(1, 1, 1, 1)) {
++		t.Errorf("client DNS = %v, want [1.1.1.1]", clientH.cfg.DNS)
++	}
++	if clientH.err != nil || serverH.err != nil {
++		t.Errorf("unexpected close: client=%v server=%v", clientH.err, serverH.err)
++	}
++}
++
++// A NoAuth server must still refuse nothing structural: an authenticating client
++// (one whose peer *does* request auth) is the SSTP path and must be unaffected.
++// This pins that NoAuth is opt-in and does not leak into the default server.
++func TestDefaultServerStillRequiresAuth(t *testing.T) {
++	w := &wire{}
++	clientH := &recordHandler{}
++	client := New("alice", "pw", w.clientTransport(), clientH)
++	serverH := &serverRecordHandler{}
++	server := NewServer(ServerConfig{
++		ClientIP: net.IPv4(10, 0, 0, 5),
++		ServerIP: net.IPv4(10, 0, 0, 1),
++		Auth:     func(u string) (string, bool) { return "pw", u == "alice" },
++	}, w.serverTransport(), serverH)
++
++	client.Start()
++	server.Start()
++	w.drive(client, server)
++
++	if !serverH.authed {
++		t.Error("the default server did not run MS-CHAPv2 (NoAuth leaked into the default)")
++	}
++	if !serverH.up || !clientH.up {
++		t.Error("authenticated link did not come up")
++	}
++}
+diff --git a/transport/raahsstp/internal/ppp/restart.go b/transport/raahsstp/internal/ppp/restart.go
+new file mode 100644
+index 0000000..a9901f4
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/restart.go
+@@ -0,0 +1,78 @@
++package ppp
++
++import "time"
++
++// The RFC 1661 Restart timer.
++//
++// A Configure-Request that draws no reply is resent every restartInterval, up to
++// maxConfigure times, before the link is declared dead. veepin's other carriers
++// (TLS under SSTP, an SSH channel) are reliable streams where a request cannot
++// be lost, which is why the state machines here were originally driven purely by
++// received packets. L2TP is the exception: its data channel is plain unreliable
++// UDP inside ESP, and the very first Configure-Request routinely races the
++// peer's pppd start-up and is dropped. Without a Restart timer both ends then
++// wait forever — each having sent a request the other never saw.
++//
++// Retransmission reuses the request's original identifier, as RFC 1661 section
++// 4.1 requires: a fresh identifier would read as a new request rather than a
++// repeat of the outstanding one.
++const (
++	restartInterval = 2 * time.Second
++	maxConfigure    = 10
++)
++
++// restartTimer tracks one control protocol's outstanding Configure-Request. The
++// zero value is an unarmed timer. All of its fields are guarded by the owning
++// session's mutex.
++type restartTimer struct {
++	timer *time.Timer
++	tries int
++}
++
++// stop disarms the timer, which is what an incoming Configure-Ack means: the
++// request it covered has been answered.
++func (r *restartTimer) stop() {
++	if r.timer != nil {
++		r.timer.Stop()
++		r.timer = nil
++	}
++	r.tries = 0
++}
++
++// alive resets the attempt counter without disarming. Any reply from the peer —
++// including a Nak or a Reject, which answer a request without acknowledging it —
++// proves the link is live, so the budget for the next request starts fresh.
++func (r *restartTimer) alive() { r.tries = 0 }
++
++// arm schedules resend to run under lock after restartInterval, and to keep
++// running until stopped or the attempt budget is spent. expired is called
++// instead once the budget runs out.
++func (r *restartTimer) arm(lock func(func()), resend func(), expired func()) {
++	r.armCustom(restartInterval, maxConfigure, lock, resend, expired)
++}
++
++// armCustom is arm with an explicit interval and attempt budget, for protocols
++// whose give-up should be faster or slower than the LCP/IPCP default (IPv6CP
++// gives up quickly: a silent peer on a reliable transport is one that does not
++// implement the protocol, and the caller wants the link rather than a stall).
++func (r *restartTimer) armCustom(interval time.Duration, maxTries int, lock func(func()), resend func(), expired func()) {
++	if r.timer != nil {
++		r.timer.Stop()
++	}
++	r.timer = time.AfterFunc(interval, func() {
++		lock(func() {
++			// A stop that raced this firing leaves timer nil; the request it
++			// covered is already answered, so there is nothing to resend.
++			if r.timer == nil {
++				return
++			}
++			r.tries++
++			if r.tries >= maxTries {
++				r.stop()
++				expired()
++				return
++			}
++			resend()
++		})
++	})
++}
+diff --git a/transport/raahsstp/internal/ppp/server.go b/transport/raahsstp/internal/ppp/server.go
+new file mode 100644
+index 0000000..4b40a48
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/server.go
+@@ -0,0 +1,385 @@
++package ppp
++
++import (
++	"crypto/rand"
++	"encoding/binary"
++	"fmt"
++	"net"
++	"sync"
++
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/mschap"
++)
++
++// Authenticator returns the password for a username, or ok=false if unknown. The
++// server session uses it to verify a client's MS-CHAPv2 response.
++type Authenticator func(username string) (password string, ok bool)
++
++// ServerHandler receives the server session's lifecycle events. The SSTP layer
++// implements it: Authenticated hands back the credentials the crypto binding
++// needs, NetworkUp signals the tunnel can carry IP, and Closed reports teardown.
++type ServerHandler interface {
++	Authenticated(username, password string, ntResponse [mschap.NTResponseLen]byte)
++	NetworkUp()
++	Closed(err error)
++}
++
++// ServerConfig is the addressing a server assigns a client over IPCP.
++type ServerConfig struct {
++	ClientIP net.IP // address assigned to the client
++	ServerIP net.IP // server's own inner address (its IPCP request)
++	DNS      []net.IP
++	Auth     Authenticator
++	// NoAuth runs the link without PPP-level authentication: LCP omits the
++	// Auth-Protocol option and the link goes straight to IPCP with no CHAP
++	// challenge. It is for carriers that authenticate above PPP -- Fortinet, whose
++	// SVPNCOOKIE has already done so. With it unset (the SSTP default) MS-CHAPv2
++	// is required and cfg.Auth verifies the client.
++	NoAuth bool
++}
++
++// ServerSession is the authenticator side of a PPP link: it opens LCP requiring
++// MS-CHAPv2, challenges the client and verifies its response, then assigns the
++// client an address over IPCP. Like the client Session it assumes a reliable,
++// in-order transport and drives purely from received packets.
++type ServerSession struct {
++	cfg ServerConfig
++	tr  Transport
++	h   ServerHandler
++
++	mu    sync.Mutex
++	phase phase
++	magic uint32
++	reqID byte
++
++	lcpReqID                    byte
++	lcpConfigReq                []byte // the outstanding request, for retransmission
++	lcpLocalOpen, lcpRemoteOpen bool
++	lcpNoMagic                  bool // set if a NoAuth client rejected Magic-Number
++
++	authChallenge [mschap.ChallengeLen]byte
++	username      string
++	password      string
++	ntResponse    [mschap.NTResponseLen]byte
++
++	ipcpReqID                     byte
++	ipcpConfigReq                 []byte // the outstanding request, for retransmission
++	ipcpLocalOpen, ipcpRemoteOpen bool
++
++	lcpRestart, ipcpRestart restartTimer
++}
++
++// NewServer builds a PPP server session that authenticates clients via cfg.Auth,
++// assigns cfg.ClientIP, sends frames through tr, and reports events to h.
++func NewServer(cfg ServerConfig, tr Transport, h ServerHandler) *ServerSession {
++	var magic [4]byte
++	_, _ = rand.Read(magic[:])
++	return &ServerSession{
++		cfg:   cfg,
++		tr:    tr,
++		h:     h,
++		magic: binary.BigEndian.Uint32(magic[:]),
++	}
++}
++
++// Start opens the link by sending the server's LCP Configure-Request, which
++// demands MS-CHAPv2 authentication.
++func (s *ServerSession) Start() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.sendLCPConfigReq()
++}
++
++// Receive dispatches one inbound PPP frame by protocol.
++func (s *ServerSession) Receive(frame []byte) {
++	protocol, payload, ok := decodeFrame(frame)
++	if !ok {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.phase == phaseClosed {
++		return
++	}
++	switch protocol {
++	case ProtocolLCP:
++		s.handleLCP(payload)
++	case ProtocolCHAP:
++		s.handleCHAP(payload)
++	case ProtocolIPCP:
++		s.handleIPCP(payload)
++	}
++}
++
++func (s *ServerSession) send(protocol uint16, payload []byte) {
++	if err := s.tr.SendPPP(encodeFrame(protocol, payload)); err != nil {
++		s.failLocked(fmt.Errorf("ppp: send: %w", err))
++	}
++}
++
++func (s *ServerSession) nextID() byte {
++	s.reqID++
++	return s.reqID
++}
++
++func (s *ServerSession) failLocked(err error) {
++	if s.phase == phaseClosed {
++		return
++	}
++	s.phase = phaseClosed
++	s.lcpRestart.stop()
++	s.ipcpRestart.stop()
++	s.h.Closed(err)
++}
++
++// withLock runs fn with the session locked, for the Restart timer's callback.
++func (s *ServerSession) withLock(fn func()) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.phase == phaseClosed {
++		return
++	}
++	fn()
++}
++
++// --- LCP ---
++
++func (s *ServerSession) sendLCPConfigReq() {
++	var magic [4]byte
++	binary.BigEndian.PutUint32(magic[:], s.magic)
++	var opts []option
++	if !s.cfg.NoAuth {
++		// The authenticator is the side that requests an Auth-Protocol; omitting it
++		// is how the peer is told this link does no PPP-level authentication.
++		opts = append(opts, option{Type: optAuthProto, Value: authMSCHAPv2})
++	}
++	if !s.lcpNoMagic {
++		opts = append(opts, option{Type: optMagic, Value: magic[:]})
++	}
++	s.lcpReqID = s.nextID()
++	s.lcpConfigReq = cpPacket{Code: codeConfigureRequest, ID: s.lcpReqID, Body: marshalOptions(opts)}.marshal()
++	s.resendLCPConfigReq()
++}
++
++// resendLCPConfigReq (re)transmits the outstanding LCP Configure-Request and
++// re-arms the Restart timer, reusing the original identifier.
++func (s *ServerSession) resendLCPConfigReq() {
++	s.send(ProtocolLCP, s.lcpConfigReq)
++	s.lcpRestart.arm(s.withLock, s.resendLCPConfigReq, func() {
++		s.failLocked(fmt.Errorf("ppp: no reply to the LCP Configure-Request"))
++	})
++}
++
++func (s *ServerSession) handleLCP(payload []byte) {
++	pkt, ok := parseCP(payload)
++	if !ok {
++		return
++	}
++	// Any LCP reply proves the peer is alive, so the Restart budget for the next
++	// request starts fresh.
++	s.lcpRestart.alive()
++	switch pkt.Code {
++	case codeConfigureRequest:
++		s.handleLCPConfigReq(pkt)
++	case codeConfigureAck:
++		if pkt.ID == s.lcpReqID {
++			s.lcpRestart.stop()
++			s.lcpLocalOpen = true
++			s.maybeLCPUp()
++		}
++	case codeConfigureNak, codeConfigureReject:
++		if s.cfg.NoAuth {
++			// The only option we sent is Magic-Number; a client that will not accept
++			// it can run without it, so drop it and re-request rather than fail.
++			s.lcpNoMagic = true
++			s.sendLCPConfigReq()
++			return
++		}
++		// The client rejected or naked our request (auth-proto or magic). We require
++		// MS-CHAPv2, so a client that will not accept it cannot proceed.
++		s.failLocked(fmt.Errorf("ppp: client rejected MS-CHAPv2 authentication"))
++	case codeTerminateRequest:
++		s.send(ProtocolLCP, cpPacket{Code: codeTerminateAck, ID: pkt.ID}.marshal())
++		s.failLocked(fmt.Errorf("ppp: client closed the link"))
++	case codeEchoRequest:
++		s.sendEchoReply(pkt)
++	}
++}
++
++func (s *ServerSession) handleLCPConfigReq(pkt cpPacket) {
++	opts, ok := parseOptions(pkt.Body)
++	if !ok {
++		return
++	}
++	var rejected []option
++	for _, o := range opts {
++		switch o.Type {
++		case optMRU, optMagic, optQuality, optPFC, optACFC:
++			// Acceptable: we send full frames regardless.
++		default:
++			rejected = append(rejected, o)
++		}
++	}
++	if len(rejected) > 0 {
++		s.send(ProtocolLCP, cpPacket{Code: codeConfigureReject, ID: pkt.ID, Body: marshalOptions(rejected)}.marshal())
++		return
++	}
++	s.send(ProtocolLCP, cpPacket{Code: codeConfigureAck, ID: pkt.ID, Body: pkt.Body}.marshal())
++	s.lcpRemoteOpen = true
++	s.maybeLCPUp()
++}
++
++func (s *ServerSession) sendEchoReply(req cpPacket) {
++	var magic [4]byte
++	binary.BigEndian.PutUint32(magic[:], s.magic)
++	body := magic[:]
++	if len(req.Body) >= 4 {
++		body = append(magic[:], req.Body[4:]...)
++	}
++	s.send(ProtocolLCP, cpPacket{Code: codeEchoReply, ID: req.ID, Body: body}.marshal())
++}
++
++func (s *ServerSession) maybeLCPUp() {
++	if s.phase != phaseLCP || !s.lcpLocalOpen || !s.lcpRemoteOpen {
++		return
++	}
++	if s.cfg.NoAuth {
++		// No PPP authentication: the carrier authenticated already, so assign the
++		// address straight away.
++		s.phase = phaseIPCP
++		s.sendIPCPConfigReq()
++		return
++	}
++	s.phase = phaseAuth
++	s.sendChallenge()
++}
++
++// --- MS-CHAPv2 authentication (authenticator role) ---
++
++func (s *ServerSession) sendChallenge() {
++	if _, err := rand.Read(s.authChallenge[:]); err != nil {
++		s.failLocked(fmt.Errorf("ppp: challenge: %w", err))
++		return
++	}
++	s.send(ProtocolCHAP, cpPacket{Code: chapChallenge, ID: s.nextID(), Body: buildChallenge(s.authChallenge, "veepin")}.marshal())
++}
++
++func (s *ServerSession) handleCHAP(payload []byte) {
++	pkt, ok := parseCP(payload)
++	if !ok || pkt.Code != chapResponse {
++		return
++	}
++	peerCh, ntResp, username, ok := parseResponse(pkt.Body)
++	if !ok {
++		s.failLocked(fmt.Errorf("ppp: malformed MS-CHAPv2 response"))
++		return
++	}
++	password, known := s.cfg.Auth(username)
++	if !known || !verifyResponse(s.authChallenge, peerCh, username, password, ntResp) {
++		s.send(ProtocolCHAP, cpPacket{Code: chapFailure, ID: pkt.ID, Body: buildFailure()}.marshal())
++		s.failLocked(fmt.Errorf("ppp: authentication failed for %q", username))
++		return
++	}
++
++	s.username, s.password, s.ntResponse = username, password, ntResp
++	success := buildSuccess(s.authChallenge, peerCh, username, password, ntResp)
++	s.send(ProtocolCHAP, cpPacket{Code: chapSuccess, ID: pkt.ID, Body: success}.marshal())
++
++	s.h.Authenticated(username, password, ntResp)
++	s.phase = phaseIPCP
++	s.sendIPCPConfigReq()
++}
++
++// --- IPCP ---
++
++func (s *ServerSession) sendIPCPConfigReq() {
++	opts := []option{{Type: optIPAddress, Value: s.cfg.ServerIP.To4()}}
++	s.ipcpReqID = s.nextID()
++	s.ipcpConfigReq = cpPacket{Code: codeConfigureRequest, ID: s.ipcpReqID, Body: marshalOptions(opts)}.marshal()
++	s.resendIPCPConfigReq()
++}
++
++// resendIPCPConfigReq (re)transmits the outstanding IPCP Configure-Request and
++// re-arms the Restart timer, reusing the original identifier.
++func (s *ServerSession) resendIPCPConfigReq() {
++	s.send(ProtocolIPCP, s.ipcpConfigReq)
++	s.ipcpRestart.arm(s.withLock, s.resendIPCPConfigReq, func() {
++		s.failLocked(fmt.Errorf("ppp: no reply to the IPCP Configure-Request"))
++	})
++}
++
++func (s *ServerSession) handleIPCP(payload []byte) {
++	pkt, ok := parseCP(payload)
++	if !ok {
++		return
++	}
++	s.ipcpRestart.alive()
++	switch pkt.Code {
++	case codeConfigureRequest:
++		s.handleIPCPConfigReq(pkt)
++	case codeConfigureAck:
++		if pkt.ID == s.ipcpReqID {
++			s.ipcpRestart.stop()
++			s.ipcpLocalOpen = true
++			s.maybeIPCPUp()
++		}
++	case codeConfigureNak, codeConfigureReject:
++		// The client naked our server address; drop the disputed option and resend a
++		// bare request, which every client accepts.
++		s.sendIPCPConfigReq()
++	}
++}
++
++// handleIPCPConfigReq answers the client's address request: it Naks any option
++// whose value is not what the server assigns (the client's address and DNS),
++// steering the client to the assigned values; once they match it Acks.
++func (s *ServerSession) handleIPCPConfigReq(pkt cpPacket) {
++	opts, ok := parseOptions(pkt.Body)
++	if !ok {
++		return
++	}
++	var nak []option
++	for _, o := range opts {
++		switch o.Type {
++		case optIPAddress:
++			if !ipEq(o.Value, s.cfg.ClientIP) {
++				nak = append(nak, option{Type: optIPAddress, Value: s.cfg.ClientIP.To4()})
++			}
++		case optPrimaryDNS:
++			if want := s.dnsAt(0); want != nil && !ipEq(o.Value, want) {
++				nak = append(nak, option{Type: optPrimaryDNS, Value: want.To4()})
++			}
++		case optSecondaryDNS:
++			if want := s.dnsAt(1); want != nil && !ipEq(o.Value, want) {
++				nak = append(nak, option{Type: optSecondaryDNS, Value: want.To4()})
++			}
++		}
++	}
++	if len(nak) > 0 {
++		s.send(ProtocolIPCP, cpPacket{Code: codeConfigureNak, ID: pkt.ID, Body: marshalOptions(nak)}.marshal())
++		return
++	}
++	s.send(ProtocolIPCP, cpPacket{Code: codeConfigureAck, ID: pkt.ID, Body: pkt.Body}.marshal())
++	s.ipcpRemoteOpen = true
++	s.maybeIPCPUp()
++}
++
++func (s *ServerSession) dnsAt(i int) net.IP {
++	if i < len(s.cfg.DNS) {
++		return s.cfg.DNS[i]
++	}
++	return nil
++}
++
++func (s *ServerSession) maybeIPCPUp() {
++	if s.phase != phaseIPCP || !s.ipcpLocalOpen || !s.ipcpRemoteOpen {
++		return
++	}
++	s.phase = phaseUp
++	s.h.NetworkUp()
++}
++
++// ipEq reports whether a 4-byte option value equals an IP address.
++func ipEq(value []byte, ip net.IP) bool {
++	v4 := ip.To4()
++	return len(value) == 4 && v4 != nil && value[0] == v4[0] && value[1] == v4[1] && value[2] == v4[2] && value[3] == v4[3]
++}
+diff --git a/transport/raahsstp/internal/ppp/server_test.go b/transport/raahsstp/internal/ppp/server_test.go
+new file mode 100644
+index 0000000..64bbd98
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/server_test.go
+@@ -0,0 +1,241 @@
++package ppp
++
++import (
++	"context"
++	"errors"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/mschap"
++)
++
++// transportFunc adapts a function to the Transport interface.
++type transportFunc func([]byte) error
++
++func (f transportFunc) SendPPP(b []byte) error { return f(b) }
++
++// wire is an in-memory full-duplex link between a client and server session: each
++// side's sends queue for the other, and a driver delivers them in rounds until
++// the exchange goes quiet.
++type wire struct {
++	mu               sync.Mutex
++	toClient, toServ [][]byte
++}
++
++func (w *wire) clientTransport() Transport {
++	return transportFunc(func(b []byte) error {
++		w.mu.Lock()
++		w.toServ = append(w.toServ, append([]byte(nil), b...))
++		w.mu.Unlock()
++		return nil
++	})
++}
++
++func (w *wire) serverTransport() Transport {
++	return transportFunc(func(b []byte) error {
++		w.mu.Lock()
++		w.toClient = append(w.toClient, append([]byte(nil), b...))
++		w.mu.Unlock()
++		return nil
++	})
++}
++
++func (w *wire) drive(client *Session, server *ServerSession) {
++	for range 200 {
++		w.mu.Lock()
++		cs, cc := w.toServ, w.toClient
++		w.toServ, w.toClient = nil, nil
++		w.mu.Unlock()
++		if len(cs) == 0 && len(cc) == 0 {
++			return
++		}
++		for _, f := range cs {
++			server.Receive(f)
++		}
++		for _, f := range cc {
++			client.Receive(f)
++		}
++	}
++}
++
++type serverRecordHandler struct {
++	username   string
++	ntResponse [mschap.NTResponseLen]byte
++	authed, up bool
++	err        error
++}
++
++func (h *serverRecordHandler) Authenticated(u, _ string, nt [mschap.NTResponseLen]byte) {
++	h.authed, h.username, h.ntResponse = true, u, nt
++}
++func (h *serverRecordHandler) NetworkUp()       { h.up = true }
++func (h *serverRecordHandler) Closed(err error) { h.err = err }
++
++// TestServerClientHandshake drives the veepin PPP client against the veepin PPP
++// server over an in-memory link and checks the whole flow converges: LCP with
++// MS-CHAPv2, a verified authentication in both directions, and IPCP assigning the
++// client the server's chosen address and DNS.
++func TestServerClientHandshake(t *testing.T) {
++	const username, password = "alice", "s3cret"
++	w := &wire{}
++
++	clientH := &recordHandler{}
++	client := New(username, password, w.clientTransport(), clientH)
++
++	serverH := &serverRecordHandler{}
++	server := NewServer(ServerConfig{
++		ClientIP: net.IPv4(10, 0, 0, 5),
++		ServerIP: net.IPv4(10, 0, 0, 1),
++		DNS:      []net.IP{net.IPv4(8, 8, 8, 8)},
++		Auth: func(u string) (string, bool) {
++			if u == username {
++				return password, true
++			}
++			return "", false
++		},
++	}, w.serverTransport(), serverH)
++
++	client.Start()
++	server.Start()
++	w.drive(client, server)
++
++	if !serverH.authed {
++		t.Fatal("server did not authenticate the client")
++	}
++	if serverH.username != username {
++		t.Errorf("server authenticated %q, want %q", serverH.username, username)
++	}
++	if !clientH.authed {
++		t.Fatal("client did not see authentication succeed")
++	}
++	if serverH.ntResponse != clientH.ntResponse {
++		t.Error("server and client disagree on the NT response")
++	}
++	if !serverH.up || !clientH.up {
++		t.Fatalf("network did not come up (server=%v client=%v)", serverH.up, clientH.up)
++	}
++	if !clientH.cfg.LocalIP.Equal(net.IPv4(10, 0, 0, 5)) {
++		t.Errorf("client assigned %v, want 10.0.0.5", clientH.cfg.LocalIP)
++	}
++	if len(clientH.cfg.DNS) != 1 || !clientH.cfg.DNS[0].Equal(net.IPv4(8, 8, 8, 8)) {
++		t.Errorf("client DNS = %v, want [8.8.8.8]", clientH.cfg.DNS)
++	}
++	if clientH.err != nil || serverH.err != nil {
++		t.Errorf("unexpected close: client=%v server=%v", clientH.err, serverH.err)
++	}
++}
++
++// TestServerRejectsWrongPassword checks the server fails a client whose password
++// does not match, and the client sees the failure.
++func TestServerRejectsWrongPassword(t *testing.T) {
++	w := &wire{}
++	clientH := &recordHandler{}
++	client := New("alice", "wrong", w.clientTransport(), clientH)
++	serverH := &serverRecordHandler{}
++	server := NewServer(ServerConfig{
++		ClientIP: net.IPv4(10, 0, 0, 5),
++		ServerIP: net.IPv4(10, 0, 0, 1),
++		Auth:     func(string) (string, bool) { return "correct", true },
++	}, w.serverTransport(), serverH)
++
++	client.Start()
++	server.Start()
++	w.drive(client, server)
++
++	if serverH.up || clientH.up {
++		t.Fatal("network came up despite a wrong password")
++	}
++	if serverH.err == nil {
++		t.Error("server did not report an auth failure")
++	}
++	if clientH.err == nil {
++		t.Error("client did not report an auth failure")
++	}
++}
++
++// echoPair brings a client and server session up over the in-memory wire, so a
++// test about liveness does not restate the handshake.
++func echoPair(t *testing.T) (*wire, *Session, *ServerSession) {
++	t.Helper()
++	const username, password = "alice", "s3cret"
++	w := &wire{}
++	client := New(username, password, w.clientTransport(), &recordHandler{})
++	server := NewServer(ServerConfig{
++		ClientIP: net.IPv4(10, 0, 0, 5),
++		ServerIP: net.IPv4(10, 0, 0, 1),
++		Auth:     func(u string) (string, bool) { return password, u == username },
++	}, w.serverTransport(), &serverRecordHandler{})
++	client.Start()
++	server.Start()
++	w.drive(client, server)
++	return w, client, server
++}
++
++// TestAnEchoRequestIsAnsweredByTheServer. This package has always answered a
++// peer's LCP Echo-Request and never sent one, which proves this end alive to a
++// peer and learns nothing about the peer -- the wrong half to have on a client.
++// Fortinet rides this layer and prefers a DTLS carrier that can stop delivering
++// without ever erroring, so the asking half is what tells it the carrier died.
++func TestAnEchoRequestIsAnsweredByTheServer(t *testing.T) {
++	w, client, server := echoPair(t)
++
++	done := make(chan error, 1)
++	go func() { done <- client.SendEcho(context.Background()) }()
++
++	// Let the request reach the server and the reply come back. drive is
++	// synchronous, so it is run until the echo resolves rather than once.
++	deadline := time.After(2 * time.Second)
++	for {
++		select {
++		case err := <-done:
++			if err != nil {
++				t.Fatalf("SendEcho: %v", err)
++			}
++			return
++		case <-deadline:
++			t.Fatal("the server never answered an LCP Echo-Request")
++		default:
++			w.drive(client, server)
++			time.Sleep(time.Millisecond)
++		}
++	}
++}
++
++// TestAnEchoNobodyAnswersDoesNotHangForever. The liveness monitor bounds each
++// probe with a context; this asserts the bound is honoured rather than the
++// caller being stuck on a channel nothing will close.
++func TestAnEchoNobodyAnswersDoesNotHangForever(t *testing.T) {
++	w := &wire{}
++	// A client with no peer at all: frames queue on the wire and nothing
++	// consumes them, which is exactly a black-holed carrier.
++	client := New("alice", "s3cret", w.clientTransport(), &recordHandler{})
++	client.Start()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
++	defer cancel()
++	if err := client.SendEcho(ctx); !errors.Is(err, context.DeadlineExceeded) {
++		t.Errorf("SendEcho against a silent peer = %v, want a deadline", err)
++	}
++}
++
++// TestAnEchoOnAClosedLinkSaysSoImmediately. A link that has already declared
++// itself dead must release a waiting probe rather than making it wait out the
++// context, so a torn-down session does not cost the caller a timeout it has
++// already earned the answer to.
++func TestAnEchoOnAClosedLinkSaysSoImmediately(t *testing.T) {
++	_, client, _ := echoPair(t)
++	// Tear the link down the way a transport failure does: there is no public
++	// Close on a client session, because the carrier's owner closes the carrier
++	// and the session learns from the send that follows.
++	client.withLock(func() { client.failLocked(errors.New("test: carrier gone")) })
++
++	start := time.Now()
++	if err := client.SendEcho(context.Background()); !errors.Is(err, ErrLinkClosed) {
++		t.Errorf("SendEcho on a closed link = %v, want ErrLinkClosed", err)
++	}
++	if elapsed := time.Since(start); elapsed > time.Second {
++		t.Errorf("SendEcho on a closed link took %v, want an immediate answer", elapsed)
++	}
++}
+diff --git a/transport/raahsstp/internal/ppp/session.go b/transport/raahsstp/internal/ppp/session.go
+new file mode 100644
+index 0000000..6f1118a
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/session.go
+@@ -0,0 +1,765 @@
++package ppp
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"net"
++	"sync"
++
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/mschap"
++)
++
++// trimToIP trims PPP Information-field padding the way the carried protocol
++// declares its own length: IPv4 by Total Length, IPv6 by Payload Length.
++// A zero-length plaintext is a keepalive and returns nil. (Vendored from
++// veepin's dataplane.TrimToIP; MIT, see NOTICE.)
++func trimToIP(plain []byte) []byte {
++	if len(plain) == 0 {
++		return nil // keepalive
++	}
++	switch plain[0] >> 4 {
++	case 4:
++		if len(plain) < 20 {
++			return nil
++		}
++		total := int(binary.BigEndian.Uint16(plain[2:4]))
++		if total < 20 || total > len(plain) {
++			return nil
++		}
++		return plain[:total]
++	case 6:
++		if len(plain) < 40 {
++			return nil
++		}
++		total := 40 + int(binary.BigEndian.Uint16(plain[4:6]))
++		if total > len(plain) {
++			return nil
++		}
++		return plain[:total]
++	}
++	return nil
++}
++
++// ErrAuth reports an MS-CHAPv2 exchange the peer refused: a CHAP Failure, or a
++// Success whose authenticator does not verify. Both are the same fact to a
++// caller -- the credentials are wrong -- and both must be distinguishable from
++// a transport fault, because `veepin connect -retry` treats a credential
++// failure as permanent and everything else as an outage worth waiting out.
++//
++// A mismatched authenticator is on this side of the line deliberately. It means
++// the peer proved it does not know the password, which is a failed
++// authentication and not a malformed packet, even though what arrived was
++// well-formed.
++var ErrAuth = errors.New("ppp: authentication failed")
++
++// LCP option types (RFC 1661 section 6).
++const (
++	optMRU       = 1
++	optAuthProto = 3
++	optQuality   = 4
++	optMagic     = 5
++	optPFC       = 7
++	optACFC      = 8
++)
++
++// IPCP option types (RFC 1332).
++const (
++	optIPAddress    = 3
++	optPrimaryDNS   = 0x81
++	optSecondaryDNS = 0x83
++)
++
++// authMSCHAPv2 is the LCP Auth-Protocol option value for MS-CHAPv2: the CHAP
++// protocol number followed by the MS-CHAPv2 algorithm identifier.
++var authMSCHAPv2 = []byte{0xc2, 0x23, 0x81}
++
++// DefaultMRU is the maximum receive unit this package advertises, comfortably
++// inside a TLS record over a typical path.
++const DefaultMRU = 1400
++
++// defaultMRU is the unexported spelling the session code uses.
++const defaultMRU = DefaultMRU
++
++// IPConfig is the network configuration IPCP assigns the client. PeerIP is the
++// server's own inner address (from its IPCP Configure-Request); the tunnel uses
++// it as the point-to-point gateway.
++//
++// LocalIP6/PeerIP6 carry the IPv6CP interface identifiers (RFC 5072), not full
++// addresses: IPv6CP negotiates the 64-bit IIDs the link endpoints use, and each
++// side forms its own address from them (typically fe80:: plus the IID). Both
++// are nil when IPv6CP was not negotiated or was never requested — most SSTP
++// servers, SoftEther among them, do not implement IPv6CP at all.
++type IPConfig struct {
++	LocalIP  net.IP
++	PeerIP   net.IP
++	DNS      []net.IP
++	LocalIP6 net.IP
++	PeerIP6  net.IP
++}
++
++// Handler receives the PPP session's lifecycle events. The SSTP layer implements
++// it: on Authenticated it computes the crypto binding and sends Call Connected,
++// and on NetworkUp the tunnel is ready to carry IP.
++type Handler interface {
++	Authenticated(ntResponse [mschap.NTResponseLen]byte)
++	NetworkUp(cfg IPConfig)
++	Closed(err error)
++}
++
++// Transport sends a fully-framed PPP packet; the SSTP layer wraps it in a data
++// packet on the TLS connection.
++type Transport interface {
++	SendPPP(frame []byte) error
++}
++
++type phase int
++
++const (
++	phaseLCP phase = iota
++	phaseAuth
++	phaseIPCP
++	phaseIPv6CP
++	phaseUp
++	phaseClosed
++)
++
++// Session is a PPP client link: it negotiates LCP, authenticates with
++// MS-CHAPv2, and negotiates IPCP, then carries IP. It is driven by received
++// packets, with one timer: the RFC 1661 Restart timer covering an outstanding
++// Configure-Request, which only fires on a lossy carrier such as L2TP's
++// unreliable data channel (see restart.go).
++type Session struct {
++	username, password string
++	tr                 Transport
++	h                  Handler
++
++	mu    sync.Mutex
++	phase phase
++	magic uint32
++	reqID byte
++
++	lcpRestart, ipcpRestart restartTimer
++
++	lcpReqID                    byte
++	lcpConfigReq                []byte // the outstanding request, for retransmission
++	lcpLocalOpen, lcpRemoteOpen bool
++	lcpAuthNaks                 int
++	lcpUseMRU, lcpUseMagic      bool
++	lcpMRU                      uint16
++	// peerRequiresAuth records whether the server's accepted LCP Configure-Request
++	// carried an Auth-Protocol option. When it did not — as with Fortinet, whose
++	// HTTPS layer already authenticated — there is no CHAP exchange and the link
++	// goes straight from LCP to IPCP. SSTP servers always request auth, so this is
++	// true there and the MS-CHAPv2 path is unchanged.
++	peerRequiresAuth bool
++
++	ipcpReqID                     byte
++	ipcpConfigReq                 []byte // the outstanding request, for retransmission
++	ipcpLocalOpen, ipcpRemoteOpen bool
++	reqIP, reqDNS1, reqDNS2       net.IP
++	peerIP                        net.IP
++
++	// IPv6CP (RFC 5072) state, mirroring the IPCP block above. Negotiation runs
++	// after IPCP when SetIPv6 enabled it, and the link does not report up until
++	// it either completes or is abandoned, so the caller learns the IPv6
++	// identifiers (or their absence) in the same NetworkUp event as the IPv4
++	// addresses. ipv6Enabled/ipv6Strict are written only before Start.
++	ipv6Enabled, ipv6Strict       bool
++	ipv6ReqID                     byte
++	ipv6ConfigReq                 []byte // the outstanding request, for retransmission
++	ipv6LocalOpen, ipv6RemoteOpen bool
++	reqIID, peerIID               []byte // 8-byte interface identifiers; nil = none/absent
++	ipv6Restart                   restartTimer
++
++	authChallenge, peerChallenge [mschap.ChallengeLen]byte
++	ntResponse                   [mschap.NTResponseLen]byte
++
++	// echoID is the identifier of the LCP Echo-Request a probe is waiting on,
++	// and echoWait the channel closed when the matching Echo-Reply arrives (or
++	// the link dies). LCP matches a reply to its request by identifier, so that
++	// is what this keys on rather than the magic number, which says whose link
++	// it is and not which question it answers.
++	echoID   byte
++	echoWait chan struct{}
++}
++
++// New builds a PPP client session that authenticates as username/password,
++// sends frames through tr, and reports events to h.
++func New(username, password string, tr Transport, h Handler) *Session {
++	var magic [4]byte
++	_, _ = rand.Read(magic[:])
++	return &Session{
++		username:    username,
++		password:    password,
++		tr:          tr,
++		h:           h,
++		magic:       binary.BigEndian.Uint32(magic[:]),
++		lcpUseMRU:   true,
++		lcpUseMagic: true,
++		lcpMRU:      defaultMRU,
++	}
++}
++
++// SetMRU overrides the LCP MRU advertised to the peer, which caps the size of
++// PPP frames we accept from the server (and, by symmetry convention, the size
++// we send). Call before Start. Values outside a sane path MTU range are clamped.
++func (s *Session) SetMRU(mru int) {
++	if mru < 576 {
++		mru = 576
++	}
++	if mru > 1500 {
++		mru = 1500
++	}
++	s.lcpMRU = uint16(mru)
++}
++
++// SetIPv6 enables IPv6CP (RFC 5072) negotiation, which runs after IPCP and
++// before the link reports up. Call before Start. Servers without IPv6CP support
++// are not fatal by default: the negotiation is abandoned after a small request
++// budget and the link comes up carrying IPv4 alone. New leaves it disabled, so
++// a session that never calls this behaves exactly as before.
++func (s *Session) SetIPv6(enable bool) { s.ipv6Enabled = enable }
++
++// SetIPv6Strict makes a link whose IPv6CP negotiation did not complete fail
++// instead of degrading to IPv4-only. Call before Start; it is meaningful only
++// alongside SetIPv6(true).
++func (s *Session) SetIPv6Strict(strict bool) { s.ipv6Strict = strict }
++
++// Start opens the link by sending the initial LCP Configure-Request.
++func (s *Session) Start() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.sendLCPConfigReq()
++}
++
++// Receive dispatches one inbound PPP frame by protocol. The SSTP layer calls it
++// for every data-packet payload during negotiation, and for control frames once
++// the tunnel is up.
++func (s *Session) Receive(frame []byte) {
++	protocol, payload, ok := decodeFrame(frame)
++	if !ok {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.phase == phaseClosed {
++		return
++	}
++	switch protocol {
++	case ProtocolLCP:
++		s.handleLCP(payload)
++	case ProtocolCHAP:
++		s.handleCHAP(payload)
++	case ProtocolIPCP:
++		s.handleIPCP(payload)
++	case ProtocolIPv6CP:
++		s.handleIPv6CP(payload)
++	}
++}
++
++// IsIP reports whether a received PPP frame carries an IP packet, and returns
++// it. The SSTP tunnel uses this to split inbound data between the TUN and the
++// PPP control machinery once the link is up.
++//
++// The packet is trimmed to the length its own header declares, which discards
++// any padding the peer added. RFC 1661 §5.1 allows a sender to pad the
++// Information field up to the MRU and makes distinguishing padding from data
++// the carried protocol's business — IP does that with its Total Length — so a
++// conforming PPP receiver has to trim here whether or not it ever pads itself.
++func IsIP(frame []byte) ([]byte, bool) {
++	protocol, payload, ok := decodeFrame(frame)
++	if !ok || protocol != ProtocolIP {
++		return nil, false
++	}
++	trimmed := trimToIP(payload)
++	if trimmed == nil {
++		return nil, false // not a well-formed IP packet
++	}
++	return trimmed, true
++}
++
++// EncapsulateIP frames an outbound IP packet as a PPP frame for a data packet.
++func EncapsulateIP(ipPacket []byte) []byte {
++	return encodeFrame(ProtocolIP, ipPacket)
++}
++
++// EncapsulateIPPadded is EncapsulateIP with the Information field padded out to
++// at least minInner octets, so the frame's size on the wire — and with it the
++// TLS record a stream-carried protocol writes it into — says less about the
++// packet inside. dataplane.Shaper decides when and how far.
++//
++// This is RFC 1661 §5.1 padding, so it needs no negotiation and no peer
++// support: the padding octets are past the end of the IP packet's own declared
++// length, and every conforming receiver delimits by that.
++func EncapsulateIPPadded(ipPacket []byte, minInner int) []byte {
++	if minInner <= len(ipPacket) {
++		return encodeFrame(ProtocolIP, ipPacket)
++	}
++	// One allocation: build the padded Information field directly inside the
++	// frame rather than padding a copy and then framing it.
++	out := make([]byte, frameHeaderLen+minInner)
++	putFrameHeader(out, ProtocolIP)
++	copy(out[frameHeaderLen:], ipPacket)
++	// The tail stays zero from make — that is the padding.
++	return out
++}
++
++func (s *Session) send(protocol uint16, payload []byte) {
++	if err := s.tr.SendPPP(encodeFrame(protocol, payload)); err != nil {
++		s.failLocked(fmt.Errorf("ppp: send: %w", err))
++	}
++}
++
++func (s *Session) nextID() byte {
++	s.reqID++
++	return s.reqID
++}
++
++func (s *Session) failLocked(err error) {
++	if s.phase == phaseClosed {
++		return
++	}
++	s.phase = phaseClosed
++	s.lcpRestart.stop()
++	s.ipcpRestart.stop()
++	s.ipv6Restart.stop()
++	// Release a probe blocked on a reply that is never coming, so a link that
++	// has already declared itself dead does not also cost the caller a timeout.
++	if s.echoWait != nil {
++		close(s.echoWait)
++		s.echoWait = nil
++	}
++	s.h.Closed(err)
++}
++
++// --- LCP ---
++
++func (s *Session) sendLCPConfigReq() {
++	var opts []option
++	if s.lcpUseMRU {
++		var mru [2]byte
++		binary.BigEndian.PutUint16(mru[:], s.lcpMRU)
++		opts = append(opts, option{Type: optMRU, Value: mru[:]})
++	}
++	if s.lcpUseMagic {
++		var magic [4]byte
++		binary.BigEndian.PutUint32(magic[:], s.magic)
++		opts = append(opts, option{Type: optMagic, Value: magic[:]})
++	}
++	s.lcpReqID = s.nextID()
++	s.lcpConfigReq = cpPacket{Code: codeConfigureRequest, ID: s.lcpReqID, Body: marshalOptions(opts)}.marshal()
++	s.resendLCPConfigReq()
++}
++
++// resendLCPConfigReq (re)transmits the outstanding LCP Configure-Request and
++// re-arms the Restart timer, reusing the original identifier.
++func (s *Session) resendLCPConfigReq() {
++	s.send(ProtocolLCP, s.lcpConfigReq)
++	s.lcpRestart.arm(s.withLock, s.resendLCPConfigReq, func() {
++		s.failLocked(fmt.Errorf("ppp: no reply to the LCP Configure-Request"))
++	})
++}
++
++// withLock runs fn with the session locked, for the Restart timer's callback.
++func (s *Session) withLock(fn func()) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.phase == phaseClosed {
++		return
++	}
++	fn()
++}
++
++// applyLCPNak adopts the values the peer suggested for our request (e.g. a
++// smaller MRU) so the next request converges.
++func (s *Session) applyLCPNak(body []byte) {
++	opts, ok := parseOptions(body)
++	if !ok {
++		return
++	}
++	for _, o := range opts {
++		switch o.Type {
++		case optMRU:
++			if len(o.Value) == 2 {
++				s.lcpMRU = binary.BigEndian.Uint16(o.Value)
++			}
++		case optMagic:
++			if len(o.Value) == 4 {
++				s.magic = binary.BigEndian.Uint32(o.Value)
++			}
++		}
++	}
++}
++
++// applyLCPReject drops options the peer refused to understand (SoftEther rejects
++// Magic-Number, for one) so the next request omits them.
++func (s *Session) applyLCPReject(body []byte) {
++	opts, ok := parseOptions(body)
++	if !ok {
++		return
++	}
++	for _, o := range opts {
++		switch o.Type {
++		case optMRU:
++			s.lcpUseMRU = false
++		case optMagic:
++			s.lcpUseMagic = false
++		}
++	}
++}
++
++func (s *Session) handleLCP(payload []byte) {
++	pkt, ok := parseCP(payload)
++	if !ok {
++		return
++	}
++	// Any LCP reply proves the peer is alive, so the Restart budget for the next
++	// request starts fresh.
++	s.lcpRestart.alive()
++	switch pkt.Code {
++	case codeConfigureRequest:
++		s.handleLCPConfigReq(pkt)
++	case codeConfigureAck:
++		if pkt.ID == s.lcpReqID {
++			s.lcpRestart.stop()
++			s.lcpLocalOpen = true
++			s.maybeLCPUp()
++		}
++	case codeConfigureNak:
++		if pkt.ID == s.lcpReqID {
++			s.applyLCPNak(pkt.Body)
++			s.sendLCPConfigReq()
++		}
++	case codeConfigureReject:
++		if pkt.ID == s.lcpReqID {
++			s.applyLCPReject(pkt.Body)
++			s.sendLCPConfigReq()
++		}
++	case codeTerminateRequest:
++		s.send(ProtocolLCP, cpPacket{Code: codeTerminateAck, ID: pkt.ID}.marshal())
++		s.failLocked(fmt.Errorf("ppp: peer closed the link"))
++	case codeEchoRequest:
++		s.sendEchoReply(pkt)
++	case codeEchoReply:
++		if s.echoWait != nil && pkt.ID == s.echoID {
++			close(s.echoWait)
++			s.echoWait = nil
++		}
++	}
++}
++
++// maxAuthNaks bounds how many times we will Configure-Nak the peer's auth
++// protocol before giving up, so a server that only ever offers something we
++// cannot do (e.g. PAP) fails cleanly instead of looping forever.
++const maxAuthNaks = 5
++
++func (s *Session) handleLCPConfigReq(pkt cpPacket) {
++	opts, ok := parseOptions(pkt.Body)
++	if !ok {
++		return
++	}
++	var rejected, naked []option
++	for _, o := range opts {
++		switch o.Type {
++		case optMRU, optMagic, optQuality, optPFC, optACFC:
++			// Acceptable: we send full frames regardless, so compression options
++			// only permit, never require, and cost us nothing to accept.
++		case optAuthProto:
++			if string(o.Value) != string(authMSCHAPv2) {
++				// We only implement MS-CHAPv2. The option is understood but its value
++				// is unacceptable, so Nak it proposing MS-CHAPv2 rather than Reject —
++				// servers such as SoftEther offer PAP first and re-offer MS-CHAPv2
++				// when Nak'd.
++				naked = append(naked, option{Type: optAuthProto, Value: authMSCHAPv2})
++			}
++		default:
++			rejected = append(rejected, o)
++		}
++	}
++	switch {
++	case len(rejected) > 0:
++		// Reject takes priority over Nak (RFC 1661 6): drop options we do not
++		// recognise; the peer re-requests without them and we then settle auth.
++		s.send(ProtocolLCP, cpPacket{Code: codeConfigureReject, ID: pkt.ID, Body: marshalOptions(rejected)}.marshal())
++	case len(naked) > 0:
++		s.lcpAuthNaks++
++		if s.lcpAuthNaks > maxAuthNaks {
++			s.failLocked(fmt.Errorf("ppp: server offers no auth protocol we support (need MS-CHAPv2)"))
++			return
++		}
++		s.send(ProtocolLCP, cpPacket{Code: codeConfigureNak, ID: pkt.ID, Body: marshalOptions(naked)}.marshal())
++	default:
++		// This request is acceptable as-is. Whether it asked for authentication
++		// decides what happens after LCP: an Auth-Protocol option present here means
++		// a CHAP challenge is coming, its absence means the link authenticates
++		// elsewhere (Fortinet) and proceeds straight to IPCP.
++		s.peerRequiresAuth = hasAuthProto(opts)
++		s.send(ProtocolLCP, cpPacket{Code: codeConfigureAck, ID: pkt.ID, Body: pkt.Body}.marshal())
++		s.lcpRemoteOpen = true
++		s.maybeLCPUp()
++	}
++}
++
++// hasAuthProto reports whether an option list requests link authentication.
++func hasAuthProto(opts []option) bool {
++	for _, o := range opts {
++		if o.Type == optAuthProto {
++			return true
++		}
++	}
++	return false
++}
++
++// ErrLinkClosed reports an echo on a link that is no longer up.
++var ErrLinkClosed = errors.New("ppp: link is closed")
++
++// SendEcho sends an LCP Echo-Request and waits for the peer's Echo-Reply.
++//
++// This is PPP's own liveness check (RFC 1661 section 5.8) and it is the right
++// probe for any carrier that can go quiet without erroring: it travels the same
++// path the data does, so it tests that path rather than a control connection
++// sitting beside it.
++//
++// This end has always answered a peer's Echo-Request and never sent one. Half a
++// mechanism proves this end alive to the peer and learns nothing about the
++// peer, which is the wrong half to have on a client.
++func (s *Session) SendEcho(ctx context.Context) error {
++	s.mu.Lock()
++	if s.phase == phaseClosed {
++		s.mu.Unlock()
++		return ErrLinkClosed
++	}
++	wait := s.echoWait
++	if wait == nil {
++		wait = make(chan struct{})
++		s.echoWait, s.echoID = wait, s.nextID()
++		var magic [4]byte
++		binary.BigEndian.PutUint32(magic[:], s.magic)
++		s.send(ProtocolLCP, cpPacket{Code: codeEchoRequest, ID: s.echoID, Body: magic[:]}.marshal())
++	}
++	s.mu.Unlock()
++
++	select {
++	case <-wait:
++		s.mu.Lock()
++		closed := s.phase == phaseClosed
++		s.mu.Unlock()
++		if closed {
++			return ErrLinkClosed
++		}
++		return nil
++	case <-ctx.Done():
++		return ctx.Err()
++	}
++}
++
++func (s *Session) sendEchoReply(req cpPacket) {
++	var magic [4]byte
++	binary.BigEndian.PutUint32(magic[:], s.magic)
++	// Echo-Reply body is our magic number followed by the request's data.
++	body := magic[:]
++	if len(req.Body) >= 4 {
++		body = append(magic[:], req.Body[4:]...)
++	}
++	s.send(ProtocolLCP, cpPacket{Code: codeEchoReply, ID: req.ID, Body: body}.marshal())
++}
++
++func (s *Session) maybeLCPUp() {
++	if s.phase != phaseLCP || !s.lcpLocalOpen || !s.lcpRemoteOpen {
++		return
++	}
++	if s.peerRequiresAuth {
++		s.phase = phaseAuth // wait for the server's MS-CHAPv2 challenge
++		return
++	}
++	// No authentication was negotiated: skip straight to IPCP.
++	s.phase = phaseIPCP
++	s.startIPCP()
++}
++
++// --- MS-CHAPv2 authentication ---
++
++func (s *Session) handleCHAP(payload []byte) {
++	pkt, ok := parseCP(payload)
++	if !ok {
++		return
++	}
++	switch pkt.Code {
++	case chapChallenge:
++		ac, _, ok := parseChallenge(pkt.Body)
++		if !ok {
++			s.failLocked(fmt.Errorf("ppp: malformed MS-CHAPv2 challenge"))
++			return
++		}
++		s.authChallenge = ac
++		body, pc, nt, err := buildResponse(ac, s.username, s.password)
++		if err != nil {
++			s.failLocked(err)
++			return
++		}
++		s.peerChallenge, s.ntResponse = pc, nt
++		s.send(ProtocolCHAP, cpPacket{Code: chapResponse, ID: pkt.ID, Body: body}.marshal())
++	case chapSuccess:
++		if err := verifySuccess(pkt.Body, s.authChallenge, s.peerChallenge, s.username, s.password, s.ntResponse); err != nil {
++			s.failLocked(err)
++			return
++		}
++		s.h.Authenticated(s.ntResponse)
++		s.phase = phaseIPCP
++		s.startIPCP()
++	case chapFailure:
++		s.failLocked(fmt.Errorf("%w: %s", ErrAuth, failureMessage(pkt.Body)))
++	}
++}
++
++// --- IPCP ---
++
++func (s *Session) startIPCP() {
++	s.reqIP = net.IPv4zero.To4()
++	s.reqDNS1 = net.IPv4zero.To4()
++	s.reqDNS2 = net.IPv4zero.To4()
++	s.sendIPCPConfigReq()
++}
++
++func (s *Session) sendIPCPConfigReq() {
++	opts := []option{{Type: optIPAddress, Value: s.reqIP}}
++	if s.reqDNS1 != nil {
++		opts = append(opts, option{Type: optPrimaryDNS, Value: s.reqDNS1})
++	}
++	if s.reqDNS2 != nil {
++		opts = append(opts, option{Type: optSecondaryDNS, Value: s.reqDNS2})
++	}
++	s.ipcpReqID = s.nextID()
++	s.ipcpConfigReq = cpPacket{Code: codeConfigureRequest, ID: s.ipcpReqID, Body: marshalOptions(opts)}.marshal()
++	s.resendIPCPConfigReq()
++}
++
++// resendIPCPConfigReq (re)transmits the outstanding IPCP Configure-Request and
++// re-arms the Restart timer, reusing the original identifier.
++func (s *Session) resendIPCPConfigReq() {
++	s.send(ProtocolIPCP, s.ipcpConfigReq)
++	s.ipcpRestart.arm(s.withLock, s.resendIPCPConfigReq, func() {
++		s.failLocked(fmt.Errorf("ppp: no reply to the IPCP Configure-Request"))
++	})
++}
++
++func (s *Session) handleIPCP(payload []byte) {
++	pkt, ok := parseCP(payload)
++	if !ok {
++		return
++	}
++	s.ipcpRestart.alive()
++	switch pkt.Code {
++	case codeConfigureRequest:
++		// Accept the server's own IPCP options and record its inner address, which
++		// the tunnel uses as the point-to-point gateway.
++		if opts, ok := parseOptions(pkt.Body); ok {
++			for _, o := range opts {
++				if o.Type == optIPAddress && len(o.Value) == 4 {
++					s.peerIP = net.IP(append([]byte(nil), o.Value...))
++				}
++			}
++		}
++		s.send(ProtocolIPCP, cpPacket{Code: codeConfigureAck, ID: pkt.ID, Body: pkt.Body}.marshal())
++		s.ipcpRemoteOpen = true
++		s.maybeIPCPUp()
++	case codeConfigureAck:
++		if pkt.ID == s.ipcpReqID {
++			s.ipcpRestart.stop()
++			s.ipcpLocalOpen = true
++			s.maybeIPCPUp()
++		}
++	case codeConfigureNak:
++		s.adoptIPCPValues(pkt.Body)
++		s.sendIPCPConfigReq()
++	case codeConfigureReject:
++		s.dropRejectedIPCP(pkt.Body)
++		s.sendIPCPConfigReq()
++	}
++}
++
++// adoptIPCPValues takes the addresses the server suggested in a Configure-Nak
++// and resubmits them, which is how the client learns its assigned IP and DNS.
++func (s *Session) adoptIPCPValues(body []byte) {
++	opts, ok := parseOptions(body)
++	if !ok {
++		return
++	}
++	for _, o := range opts {
++		if len(o.Value) != 4 {
++			continue
++		}
++		v := net.IP(append([]byte(nil), o.Value...))
++		switch o.Type {
++		case optIPAddress:
++			s.reqIP = v
++		case optPrimaryDNS:
++			s.reqDNS1 = v
++		case optSecondaryDNS:
++			s.reqDNS2 = v
++		}
++	}
++}
++
++// dropRejectedIPCP removes options the server rejected (commonly the DNS
++// requests) so the resent request can converge.
++func (s *Session) dropRejectedIPCP(body []byte) {
++	opts, ok := parseOptions(body)
++	if !ok {
++		return
++	}
++	for _, o := range opts {
++		switch o.Type {
++		case optPrimaryDNS:
++			s.reqDNS1 = nil
++		case optSecondaryDNS:
++			s.reqDNS2 = nil
++		}
++	}
++}
++
++func (s *Session) maybeIPCPUp() {
++	if s.phase != phaseIPCP || !s.ipcpLocalOpen || !s.ipcpRemoteOpen {
++		return
++	}
++	if s.ipv6Enabled {
++		// IPv6CP follows IPCP and precedes the up event, so both families'
++		// results reach the caller in one NetworkUp (see ipv6cp.go).
++		s.phase = phaseIPv6CP
++		s.startIPv6CP()
++		return
++	}
++	s.bringUpLocked()
++}
++
++// bringUpLocked reports the negotiated configuration to the handler. The IPv6
++// fields are set only when IPv6CP completed with a usable identifier on each
++// side; with SetIPv6Strict an incomplete IPv6 negotiation fails the link
++// instead of degrading, which is the only way strictness manifests.
++func (s *Session) bringUpLocked() {
++	if s.phase != phaseIPCP && s.phase != phaseIPv6CP {
++		return
++	}
++	negotiated := s.ipv6Enabled &&
++		s.ipv6LocalOpen && s.ipv6RemoteOpen &&
++		len(s.reqIID) == ipv6IIDLen && len(s.peerIID) == ipv6IIDLen
++	if s.ipv6Enabled && s.ipv6Strict && !negotiated {
++		s.failLocked(fmt.Errorf("%w: peer did not negotiate IPv6CP", ErrIPv6Negotiation))
++		return
++	}
++	s.phase = phaseUp
++	cfg := IPConfig{LocalIP: s.reqIP, PeerIP: s.peerIP}
++	for _, d := range []net.IP{s.reqDNS1, s.reqDNS2} {
++		if d != nil && !d.Equal(net.IPv4zero) {
++			cfg.DNS = append(cfg.DNS, d)
++		}
++	}
++	if negotiated {
++		cfg.LocalIP6 = net.IP(append([]byte(nil), s.reqIID...))
++		cfg.PeerIP6 = net.IP(append([]byte(nil), s.peerIID...))
++	}
++	s.h.NetworkUp(cfg)
++}
+diff --git a/transport/raahsstp/internal/ppp/session_test.go b/transport/raahsstp/internal/ppp/session_test.go
+new file mode 100644
+index 0000000..2e49eea
+--- /dev/null
++++ b/transport/raahsstp/internal/ppp/session_test.go
+@@ -0,0 +1,334 @@
++package ppp
++
++import (
++	"errors"
++	"net"
++	"testing"
++
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/mschap"
++)
++
++// captureTransport records the frames the session sends.
++type captureTransport struct{ frames [][]byte }
++
++func (c *captureTransport) SendPPP(frame []byte) error {
++	c.frames = append(c.frames, append([]byte(nil), frame...))
++	return nil
++}
++
++// lastCP pops the most recent sent frame and decodes it as a control-protocol
++// packet, asserting its PPP protocol.
++func (c *captureTransport) lastCP(t *testing.T, wantProto uint16) cpPacket {
++	t.Helper()
++	if len(c.frames) == 0 {
++		t.Fatal("no frame sent")
++	}
++	frame := c.frames[len(c.frames)-1]
++	proto, payload, ok := decodeFrame(frame)
++	if !ok || proto != wantProto {
++		t.Fatalf("frame protocol = %#x, want %#x", proto, wantProto)
++	}
++	pkt, ok := parseCP(payload)
++	if !ok {
++		t.Fatal("malformed control packet")
++	}
++	return pkt
++}
++
++type recordHandler struct {
++	ntResponse [mschap.NTResponseLen]byte
++	authed     bool
++	cfg        IPConfig
++	up         bool
++	err        error
++}
++
++func (r *recordHandler) Authenticated(nt [mschap.NTResponseLen]byte) {
++	r.authed = true
++	r.ntResponse = nt
++}
++func (r *recordHandler) NetworkUp(cfg IPConfig) { r.up = true; r.cfg = cfg }
++func (r *recordHandler) Closed(err error)       { r.err = err }
++
++// deliver feeds a server-originated control packet to the session.
++func deliver(s *Session, protocol uint16, code, id byte, body []byte) {
++	s.Receive(encodeFrame(protocol, cpPacket{Code: code, ID: id, Body: body}.marshal()))
++}
++
++// TestFullNegotiation drives a scripted server through LCP, MS-CHAPv2, and IPCP,
++// checking the client's responses and that it surfaces the assigned IP, DNS, and
++// the NT response the crypto binding needs.
++func TestFullNegotiation(t *testing.T) {
++	const username, password = "User", "clientPass"
++	tr := &captureTransport{}
++	h := &recordHandler{}
++	s := New(username, password, tr, h)
++
++	// 1. Start -> LCP Configure-Request.
++	s.Start()
++	req := tr.lastCP(t, ProtocolLCP)
++	if req.Code != codeConfigureRequest {
++		t.Fatalf("first packet code = %d, want Configure-Request", req.Code)
++	}
++
++	// 2. Server acks our LCP request, and sends its own with MS-CHAPv2 auth.
++	deliver(s, ProtocolLCP, codeConfigureAck, req.ID, req.Body)
++	serverLCP := marshalOptions([]option{
++		{Type: optMRU, Value: []byte{0x05, 0xdc}},
++		{Type: optAuthProto, Value: authMSCHAPv2},
++		{Type: optMagic, Value: []byte{1, 2, 3, 4}},
++	})
++	deliver(s, ProtocolLCP, codeConfigureRequest, 7, serverLCP)
++	if ack := tr.lastCP(t, ProtocolLCP); ack.Code != codeConfigureAck || ack.ID != 7 {
++		t.Fatalf("expected LCP Ack for id 7, got code %d id %d", ack.Code, ack.ID)
++	}
++
++	// 3. Server sends the MS-CHAPv2 challenge; client must respond.
++	var authCh [16]byte
++	for i := range authCh {
++		authCh[i] = byte(i + 1)
++	}
++	challengeBody := append([]byte{16}, authCh[:]...)
++	challengeBody = append(challengeBody, "server"...)
++	deliver(s, ProtocolCHAP, chapChallenge, 9, challengeBody)
++
++	resp := tr.lastCP(t, ProtocolCHAP)
++	if resp.Code != chapResponse || resp.ID != 9 {
++		t.Fatalf("expected CHAP Response id 9, got code %d id %d", resp.Code, resp.ID)
++	}
++	// Extract the peer challenge and NT response the client generated.
++	if len(resp.Body) < 1+mschapResponseValueLen || resp.Body[0] != mschapResponseValueLen {
++		t.Fatalf("CHAP response value size = %d, want %d", resp.Body[0], mschapResponseValueLen)
++	}
++	var peerCh [16]byte
++	var ntResp [mschap.NTResponseLen]byte
++	copy(peerCh[:], resp.Body[1:17])
++	copy(ntResp[:], resp.Body[25:49])
++	if string(resp.Body[50:]) != username {
++		t.Errorf("CHAP response name = %q, want %q", resp.Body[50:], username)
++	}
++
++	// 4. Server proves itself with the matching authenticator response.
++	authString := mschap.AuthenticatorResponse(authCh, peerCh, username, password, ntResp)
++	deliver(s, ProtocolCHAP, chapSuccess, 9, []byte(authString+" M=Welcome"))
++	if !h.authed {
++		t.Fatal("Authenticated event not fired")
++	}
++	if h.ntResponse != ntResp {
++		t.Error("Authenticated NT response does not match the one sent")
++	}
++
++	// 5. Client starts IPCP; server naks with the assigned IP and DNS.
++	ipcpReq := tr.lastCP(t, ProtocolIPCP)
++	if ipcpReq.Code != codeConfigureRequest {
++		t.Fatalf("expected IPCP Configure-Request, got code %d", ipcpReq.Code)
++	}
++	nak := marshalOptions([]option{
++		{Type: optIPAddress, Value: []byte{10, 0, 0, 5}},
++		{Type: optPrimaryDNS, Value: []byte{8, 8, 8, 8}},
++		{Type: optSecondaryDNS, Value: []byte{0, 0, 0, 0}},
++	})
++	deliver(s, ProtocolIPCP, codeConfigureNak, ipcpReq.ID, nak)
++
++	// Client resends with the adopted values; server acks it.
++	ipcpReq2 := tr.lastCP(t, ProtocolIPCP)
++	if ipcpReq2.Code != codeConfigureRequest {
++		t.Fatalf("expected resent IPCP Configure-Request, got code %d", ipcpReq2.Code)
++	}
++	deliver(s, ProtocolIPCP, codeConfigureAck, ipcpReq2.ID, ipcpReq2.Body)
++
++	// Server sends its own IPCP request; client acks and the network comes up.
++	deliver(s, ProtocolIPCP, codeConfigureRequest, 20, marshalOptions([]option{
++		{Type: optIPAddress, Value: []byte{10, 0, 0, 1}},
++	}))
++
++	if !h.up {
++		t.Fatal("NetworkUp event not fired")
++	}
++	if !h.cfg.LocalIP.Equal(net.IPv4(10, 0, 0, 5)) {
++		t.Errorf("assigned IP = %v, want 10.0.0.5", h.cfg.LocalIP)
++	}
++	if len(h.cfg.DNS) != 1 || !h.cfg.DNS[0].Equal(net.IPv4(8, 8, 8, 8)) {
++		t.Errorf("DNS = %v, want [8.8.8.8]", h.cfg.DNS)
++	}
++	if h.err != nil {
++		t.Errorf("unexpected Closed(%v)", h.err)
++	}
++}
++
++// TestAuthFailure checks a CHAP Failure surfaces as a Closed error.
++func TestAuthFailure(t *testing.T) {
++	tr := &captureTransport{}
++	h := &recordHandler{}
++	s := New("User", "wrong", tr, h)
++	s.Start()
++
++	// Skip straight to auth by opening LCP both ways.
++	req := tr.lastCP(t, ProtocolLCP)
++	deliver(s, ProtocolLCP, codeConfigureAck, req.ID, req.Body)
++	deliver(s, ProtocolLCP, codeConfigureRequest, 1, marshalOptions([]option{
++		{Type: optAuthProto, Value: authMSCHAPv2},
++	}))
++	var authCh [16]byte
++	deliver(s, ProtocolCHAP, chapChallenge, 2, append([]byte{16}, authCh[:]...))
++	deliver(s, ProtocolCHAP, chapFailure, 2, []byte("E=691 R=0 C=00 V=3 M=Access denied"))
++
++	if h.err == nil {
++		t.Fatal("expected Closed error on auth failure")
++	}
++	// It must be ErrAuth and not just an error. Four protocols carry PPP --
++	// SSTP, L2TP, Fortinet, and the server halves of both -- and each of them
++	// relies on this to hand the caller client.ErrAuth, which is what stops
++	// `veepin connect -retry` replaying a wrong password until the account is
++	// locked and what makes NetworkManager re-prompt instead of reporting a
++	// dead network.
++	if !errors.Is(h.err, ErrAuth) {
++		t.Errorf("Closed error = %v, want one satisfying errors.Is(err, ErrAuth)", h.err)
++	}
++	if h.up {
++		t.Error("NetworkUp should not fire on auth failure")
++	}
++}
++
++// TestLCPAuthNakToMSCHAPv2 checks that when the server offers an auth protocol we
++// do not implement (PAP here), the client Configure-Naks it proposing MS-CHAPv2
++// rather than rejecting and failing — the negotiation SoftEther requires.
++func TestLCPAuthNakToMSCHAPv2(t *testing.T) {
++	tr := &captureTransport{}
++	h := &recordHandler{}
++	s := New("User", "pass", tr, h)
++	s.Start()
++
++	pap := marshalOptions([]option{{Type: optAuthProto, Value: []byte{0xc0, 0x23}}})
++	deliver(s, ProtocolLCP, codeConfigureRequest, 1, pap)
++
++	nak := tr.lastCP(t, ProtocolLCP)
++	if nak.Code != codeConfigureNak {
++		t.Fatalf("expected Configure-Nak, got code %d", nak.Code)
++	}
++	opts, ok := parseOptions(nak.Body)
++	if !ok || len(opts) != 1 || opts[0].Type != optAuthProto || string(opts[0].Value) != string(authMSCHAPv2) {
++		t.Fatalf("Nak should propose MS-CHAPv2, got body %x", nak.Body)
++	}
++	if h.err != nil {
++		t.Errorf("unexpected Closed(%v) — must keep negotiating", h.err)
++	}
++}
++
++// TestLCPRejectDropsMagic checks that a Configure-Reject of our Magic-Number
++// option (SoftEther does this) makes the client resend without it, instead of
++// looping on the same rejected request forever.
++func TestLCPRejectDropsMagic(t *testing.T) {
++	tr := &captureTransport{}
++	h := &recordHandler{}
++	s := New("User", "pass", tr, h)
++	s.Start()
++
++	first := tr.lastCP(t, ProtocolLCP)
++	opts, _ := parseOptions(first.Body)
++	var magicOpt option
++	for _, o := range opts {
++		if o.Type == optMagic {
++			magicOpt = o
++		}
++	}
++	if magicOpt.Type != optMagic {
++		t.Fatal("first LCP request carried no Magic-Number option")
++	}
++
++	deliver(s, ProtocolLCP, codeConfigureReject, first.ID, marshalOptions([]option{magicOpt}))
++
++	resent := tr.lastCP(t, ProtocolLCP)
++	if resent.Code != codeConfigureRequest {
++		t.Fatalf("expected a resent Configure-Request, got code %d", resent.Code)
++	}
++	ropts, _ := parseOptions(resent.Body)
++	for _, o := range ropts {
++		if o.Type == optMagic {
++			t.Error("resent request still contains Magic-Number after a Reject")
++		}
++	}
++}
++
++// testIPv4 builds a well-formed IPv4 packet of total length n, with a
++// distinguishable payload so a bad trim is visible rather than merely the wrong
++// length.
++func testIPv4(n int) []byte {
++	p := make([]byte, n)
++	p[0] = 0x45
++	p[2], p[3] = byte(n>>8), byte(n)
++	p[9] = 1
++	for i := 20; i < n; i++ {
++		p[i] = byte(i)
++	}
++	return p
++}
++
++// TestIPFrameHelpers checks the IP encapsulation round-trips.
++func TestIPFrameHelpers(t *testing.T) {
++	pkt := testIPv4(28)
++	frame := EncapsulateIP(pkt)
++	got, ok := IsIP(frame)
++	if !ok {
++		t.Fatal("IsIP did not recognise an IP frame")
++	}
++	if string(got) != string(pkt) {
++		t.Errorf("round trip = %x, want %x", got, pkt)
++	}
++	if _, ok := IsIP(encodeFrame(ProtocolLCP, []byte{1, 2})); ok {
++		t.Error("IsIP matched an LCP frame")
++	}
++}
++
++// TestEncapsulateIPPaddedRoundTrip covers the shaper's PPP vehicle: RFC 1661
++// §5.1 padding, which needs no negotiation because IP delimits itself and a
++// conforming receiver therefore has to trim by the header regardless.
++func TestEncapsulateIPPaddedRoundTrip(t *testing.T) {
++	for _, size := range []int{20, 28, 576} {
++		pkt := testIPv4(size)
++		frame := EncapsulateIPPadded(pkt, 1400)
++		if want := frameHeaderLen + 1400; len(frame) != want {
++			t.Errorf("size %d: frame = %d octets, want %d", size, len(frame), want)
++		}
++		// A padded small packet must be the same size on the wire as a genuine
++		// full one — that is the whole point.
++		if full := EncapsulateIP(testIPv4(1400)); len(frame) != len(full) {
++			t.Errorf("size %d: padded frame %d != genuine full frame %d", size, len(frame), len(full))
++		}
++		got, ok := IsIP(frame)
++		if !ok {
++			t.Fatalf("size %d: IsIP rejected a padded frame", size)
++		}
++		if string(got) != string(pkt) {
++			t.Errorf("size %d: recovered %x, want %x", size, got, pkt)
++		}
++	}
++}
++
++// A target at or below the packet's own size must leave it alone.
++func TestEncapsulateIPPaddedIsAFloor(t *testing.T) {
++	pkt := testIPv4(1400)
++	if padded, plain := EncapsulateIPPadded(pkt, 576), EncapsulateIP(pkt); len(padded) != len(plain) {
++		t.Errorf("padded = %d octets, want %d (a target below the packet must not change it)", len(padded), len(plain))
++	}
++}
++
++// A frame whose IP header does not describe its contents is not an IP frame.
++// The receive path must reject it rather than hand the TUN something malformed.
++func TestIsIPRejectsMalformed(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		payload []byte
++	}{
++		{"declared length overruns the frame", []byte{0x45, 0, 0, 20, 1, 2, 3, 4}},
++		{"zero total length", []byte{0x45, 0, 0, 0, 1, 2, 3, 4}},
++		{"not an IP packet at all", []byte{0xff, 0xff}},
++		{"empty", nil},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if _, ok := IsIP(encodeFrame(ProtocolIP, tc.payload)); ok {
++				t.Error("IsIP accepted a malformed IP frame")
++			}
++		})
++	}
++}
+diff --git a/transport/raahsstp/internal/sstp/control.go b/transport/raahsstp/internal/sstp/control.go
+new file mode 100644
+index 0000000..bb5992e
+--- /dev/null
++++ b/transport/raahsstp/internal/sstp/control.go
+@@ -0,0 +1,169 @@
++package sstp
++
++import (
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"fmt"
++	"io"
++	"strings"
++
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/mschap"
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/sstp/wire"
++)
++
++// sstpURI is the fixed SSTP endpoint every server exposes ([MS-SSTP] 2.2).
++const sstpURI = "/sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/"
++
++// sstpHandshake performs the SSTP HTTP-layer handshake over the TLS connection:
++// an SSTP_DUPLEX_POST to the well-known URI (not an HTTP CONNECT) with a maximal
++// Content-Length that marks the body as the effectively unbounded SSTP stream.
++// The server answers 200 OK, after which the connection carries SSTP packets.
++func HTTPHandshake(conn io.ReadWriter, host string) error {
++	correlationID, err := newCorrelationID()
++	if err != nil {
++		return err
++	}
++	req := "SSTP_DUPLEX_POST " + sstpURI + " HTTP/1.1\r\n" +
++		"Host: " + host + "\r\n" +
++		"SSTPCORRELATIONID: " + correlationID + "\r\n" +
++		"Content-Length: 18446744073709551615\r\n" +
++		"\r\n"
++	if _, err := io.WriteString(conn, req); err != nil {
++		return fmt.Errorf("write request: %w", err)
++	}
++
++	status, err := readHTTPHeader(conn)
++	if err != nil {
++		return err
++	}
++	parts := strings.Fields(status)
++	if len(parts) < 2 || (parts[0] != "HTTP/1.1" && parts[0] != "HTTP/1.0") || parts[1] != "200" {
++		return fmt.Errorf("server rejected SSTP: %s", status)
++	}
++	return nil
++}
++
++// readHTTPHeader reads the response header block one byte at a time until the
++// CRLFCRLF terminator and returns the status line. Reading unbuffered matters:
++// the SSTP binary stream begins immediately after the header, so a buffered
++// reader could swallow the first packet's bytes.
++func readHTTPHeader(conn io.Reader) (status string, err error) {
++	var buf []byte
++	b := make([]byte, 1)
++	for {
++		if _, err := io.ReadFull(conn, b); err != nil {
++			return "", fmt.Errorf("read response: %w", err)
++		}
++		buf = append(buf, b[0])
++		if len(buf) >= 4 && string(buf[len(buf)-4:]) == "\r\n\r\n" {
++			break
++		}
++		if len(buf) > 16384 {
++			return "", fmt.Errorf("response header too large")
++		}
++	}
++	if i := strings.Index(string(buf), "\r\n"); i >= 0 {
++		return string(buf[:i]), nil
++	}
++	return string(buf), nil
++}
++
++// newCorrelationID returns a random GUID in the {XXXXXXXX-...} form SSTP servers
++// expect for the SSTPCORRELATIONID header.
++func newCorrelationID() (string, error) {
++	var u [16]byte
++	if _, err := rand.Read(u[:]); err != nil {
++		return "", fmt.Errorf("correlation id: %w", err)
++	}
++	u[6] = (u[6] & 0x0f) | 0x40 // version 4
++	u[8] = (u[8] & 0x3f) | 0x80 // variant
++	return fmt.Sprintf("{%08X-%04X-%04X-%04X-%012X}",
++		u[0:4], u[4:6], u[6:8], u[8:10], u[10:16]), nil
++}
++
++// sendCallConnectRequest sends SSTP_MSG_CALL_CONNECT_REQUEST. It carries only the
++// Encapsulated Protocol ID attribute (PPP); the crypto-binding nonce is chosen by
++// the server and returned in the Call Connect Ack, not requested here.
++func SendCallConnectRequest(w io.Writer) error {
++	attrs := []wire.Attribute{
++		{ID: wire.AttrEncapsulatedProtocolID, Value: []byte{0x00, wire.ProtocolPPP}},
++	}
++	pkt, err := wire.EncodeControl(wire.MsgCallConnectRequest, attrs)
++	if err != nil {
++		return err
++	}
++	_, err = w.Write(pkt)
++	return err
++}
++
++// readCallConnectAck reads the CallConnectAck response and returns the server's
++// crypto-binding nonce. The nonce (MS-SSTP 2.2.3, Reserved(3) | HashBitmap(1) |
++// Nonce(32)) is echoed back in the CallConnected message, so the client must use
++// the server's value rather than generating its own.
++func ReadCallConnectAck(r io.Reader) (nonce []byte, err error) {
++	control, body, err := wire.ReadPacket(r)
++	if err != nil {
++		return nil, fmt.Errorf("read CallConnectAck: %w", err)
++	}
++	if !control {
++		return nil, fmt.Errorf("expected a control packet")
++	}
++	msg, err := wire.ParseControl(body)
++	if err != nil {
++		return nil, fmt.Errorf("parse CallConnectAck: %w", err)
++	}
++	switch msg.Type {
++	case wire.MsgCallConnectAck:
++	case wire.MsgCallConnectNak:
++		return nil, fmt.Errorf("server rejected the connection (CallConnectNak)")
++	default:
++		return nil, fmt.Errorf("unexpected response %#x", msg.Type)
++	}
++
++	cbr, ok := msg.Attribute(wire.AttrCryptoBindingReq)
++	if !ok {
++		return nil, fmt.Errorf("CallConnectAck missing the crypto-binding request")
++	}
++	if len(cbr.Value) < 4+wire.NonceLen {
++		return nil, fmt.Errorf("%w: short crypto-binding request", wire.ErrMalformed)
++	}
++	if cbr.Value[3]&wire.CertHashSHA256 == 0 {
++		return nil, fmt.Errorf("server does not offer SHA-256 crypto binding (bitmap %#x)", cbr.Value[3])
++	}
++	return append([]byte(nil), cbr.Value[4:4+wire.NonceLen]...), nil
++}
++
++// buildCallConnected builds a fully-formed SSTP_MSG_CALL_CONNECTED packet. The
++// compound MAC covers the whole control message with its own MAC field zeroed, so
++// the packet is built once with a zero MAC, the MAC is computed over the message
++// body (everything after the 4-octet packet header), and its trailing bytes are
++// patched in place.
++func BuildCallConnected(nonce, serverCertDER []byte, hlak [mschap.HLAKLen]byte) ([]byte, error) {
++	cmk := DeriveCMK(hlak)
++	certHash := sha256Sum(serverCertDER)
++
++	val := BuildCBValue(nonce, certHash, make([]byte, wire.CompoundMACLen))
++	pkt, err := wire.EncodeControl(wire.MsgCallConnected,
++		[]wire.Attribute{{ID: wire.AttrCryptoBinding, Value: val}})
++	if err != nil {
++		return nil, err
++	}
++
++	// The compound MAC covers the whole packet — the 4-octet header included — with
++	// the MAC field (built as zeros above) zeroed.
++	mac := hmacSha256(cmk, pkt)
++	copy(pkt[len(pkt)-wire.CompoundMACLen:], mac)
++	return pkt, nil
++}
++
++func sha256Sum(b []byte) []byte {
++	h := sha256.Sum256(b)
++	return h[:]
++}
++
++func hmacSha256(key, data []byte) []byte {
++	h := hmac.New(sha256.New, key)
++	h.Write(data)
++	return h.Sum(nil)
++}
+diff --git a/transport/raahsstp/internal/sstp/crypto.go b/transport/raahsstp/internal/sstp/crypto.go
+new file mode 100644
+index 0000000..52a07a3
+--- /dev/null
++++ b/transport/raahsstp/internal/sstp/crypto.go
+@@ -0,0 +1,133 @@
++package sstp
++
++import (
++	"bytes"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/binary"
++	"fmt"
++
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/mschap"
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/sstp/wire"
++)
++
++var sstpLabel = []byte("SSTP inner method derived CMK")
++
++// prfPlus derives n bytes using the SSTP variant of PRF+ (MS-SSTP section
++// 3.2.5.2.2). Unlike IKEv2 PRF+, every iteration includes the total
++// requested length as a 16-bit little-endian field before the counter:
++//
++//	T_i = HMAC-SHA256(K, T_{i-1} | S | LEN_{LE} | i)
++func prfPlus(key, seed []byte, n int) []byte {
++	h := hmac.New(sha256.New, key)
++
++	lenLE := make([]byte, 2)
++	binary.LittleEndian.PutUint16(lenLE, uint16(n))
++
++	out := make([]byte, 0, n)
++	var prev []byte
++	var counter [1]byte
++	for len(out) < n {
++		counter[0]++
++		h.Reset()
++		h.Write(prev)
++		h.Write(seed)
++		h.Write(lenLE)
++		h.Write(counter[:])
++		prev = h.Sum(nil)
++		out = append(out, prev...)
++	}
++	return out[:n]
++}
++
++// DeriveCMK computes the compound MAC key from the HLAK:
++//
++//	CMK = PRF+(HLAK, "SSTP inner method derived CMK", 32)
++func DeriveCMK(hlak [mschap.HLAKLen]byte) []byte {
++	return prfPlus(hlak[:], sstpLabel, 32)
++}
++
++// CBValueLen is the total length of a crypto-binding attribute value.
++const CBValueLen = 1 + 1 + 2 + wire.NonceLen + wire.CertHashLen + wire.CompoundMACLen
++
++// BuildCBValue constructs the crypto-binding attribute value for a
++// CallConnected message. The layout (MS-SSTP 2.2.2) is Reserved(3) |
++// HashProtocol(1) | Nonce(32) | CertHash(32) | CompoundMAC(32); only SHA-256 is
++// implemented, so the hash protocol byte is always CertHashSHA256.
++func BuildCBValue(nonce, certHash, compoundMAC []byte) []byte {
++	v := make([]byte, CBValueLen)
++	v[3] = wire.CertHashSHA256
++	copy(v[4:36], nonce)
++	copy(v[36:68], certHash)
++	copy(v[68:100], compoundMAC)
++	return v
++}
++
++// VerifyCryptoBinding verifies the crypto-binding attribute in an
++// SSTP_MSG_CALL_CONNECTED control message body: the certificate hash matches the
++// server's own certificate, and the compound MAC over the whole packet (the
++// 4-octet packet header prepended to body, with the MAC field zeroed) reproduces
++// under the CMK derived from the client's HLAK.
++func VerifyCryptoBinding(body []byte, hlak [mschap.HLAKLen]byte, serverCertDER []byte) error {
++	cb, mac, err := extractAndZeroMAC(body)
++	if err != nil {
++		return fmt.Errorf("sstp: crypto binding: %w", err)
++	}
++
++	expectedHash := sha256.Sum256(serverCertDER)
++	if !bytes.Equal(cb[36:68], expectedHash[:]) {
++		return fmt.Errorf("sstp: cert hash mismatch")
++	}
++
++	cmk := DeriveCMK(hlak)
++	h := hmac.New(sha256.New, cmk)
++	h.Write(controlPacketHeader(len(body)))
++	h.Write(body)
++	expectedMAC := h.Sum(nil)
++
++	if !hmac.Equal(mac, expectedMAC) {
++		return fmt.Errorf("sstp: compound MAC mismatch")
++	}
++	return nil
++}
++
++// controlPacketHeader reconstructs the 4-octet SSTP header for a control packet
++// whose body is bodyLen bytes: version, the control flag, and the total length.
++// The compound MAC covers the packet including this header.
++func controlPacketHeader(bodyLen int) []byte {
++	total := wire.HeaderLen + bodyLen
++	return []byte{wire.Version, 0x01, byte(total >> 8), byte(total)}
++}
++
++// extractAndZeroMAC locates ATTRIB_CRYPTO_BINDING in the body, returns its value
++// and the MAC bytes, and zeros the MAC in body.
++func extractAndZeroMAC(body []byte) (value []byte, mac []byte, err error) {
++	if len(body) < 4 {
++		return nil, nil, wire.ErrMalformed
++	}
++	num := int(binary.BigEndian.Uint16(body[2:4]))
++	b := body[4:]
++	for range num {
++		if len(b) < 4 {
++			return nil, nil, wire.ErrMalformed
++		}
++		length := int(binary.BigEndian.Uint16(b[2:4]) & 0x0fff)
++		if length < 4 || length > len(b) {
++			return nil, nil, wire.ErrMalformed
++		}
++		if b[1] == wire.AttrCryptoBinding {
++			val := b[4:length]
++			if len(val) < CBValueLen {
++				return nil, nil, fmt.Errorf("%w: short crypto binding value", wire.ErrMalformed)
++			}
++			macStart := len(val) - wire.CompoundMACLen
++			mac = append([]byte(nil), val[macStart:]...)
++			for i := range val[macStart:] {
++				val[macStart+i] = 0
++			}
++			return val, mac, nil
++		}
++		b = b[length:]
++	}
++	return nil, nil, fmt.Errorf("sstp: no crypto binding attribute found")
++}
+diff --git a/transport/raahsstp/internal/sstp/wire/datapath_test.go b/transport/raahsstp/internal/sstp/wire/datapath_test.go
+new file mode 100644
+index 0000000..3b2157b
+--- /dev/null
++++ b/transport/raahsstp/internal/sstp/wire/datapath_test.go
+@@ -0,0 +1,47 @@
++package wire
++
++import (
++	"fmt"
++	"testing"
++)
++
++func sstpPayload(n int) []byte {
++	p := make([]byte, n)
++	for i := range p {
++		p[i] = byte(i)
++	}
++	return p
++}
++
++var sstpSizes = []int{64, 576, 1400}
++
++// BenchmarkEncodeData measures wrapping a PPP payload in an SSTP data packet. SSTP
++// runs over TLS, so this 4-octet header prepend is the veepin-specific per-packet
++// cost.
++func BenchmarkEncodeData(b *testing.B) {
++	for _, size := range sstpSizes {
++		b.Run(fmt.Sprintf("%d", size), func(b *testing.B) {
++			payload := sstpPayload(size)
++			b.SetBytes(int64(size))
++			b.ReportAllocs()
++			b.ResetTimer()
++			for i := 0; i < b.N; i++ {
++				if _, err := EncodeData(payload); err != nil {
++					b.Fatal(err)
++				}
++			}
++		})
++	}
++}
++
++// TestFramingAllocations pins EncodeData to a single allocation (the framed packet).
++func TestFramingAllocations(t *testing.T) {
++	payload := sstpPayload(1400)
++	if n := testing.AllocsPerRun(100, func() {
++		if _, err := EncodeData(payload); err != nil {
++			t.Fatal(err)
++		}
++	}); n > 1 {
++		t.Errorf("EncodeData allocates %.0f times, want 1", n)
++	}
++}
+diff --git a/transport/raahsstp/internal/sstp/wire/fuzz_test.go b/transport/raahsstp/internal/sstp/wire/fuzz_test.go
+new file mode 100644
+index 0000000..a7342f5
+--- /dev/null
++++ b/transport/raahsstp/internal/sstp/wire/fuzz_test.go
+@@ -0,0 +1,18 @@
++package wire
++
++import "testing"
++
++// Fuzz targets for the SSTP control-message codec.
++//
++// SSTP runs inside TLS, so a peer has completed a TLS handshake before reaching
++// this -- but it has not yet authenticated, and the attribute walk is
++// length-prefixed.
++
++func FuzzParseControl(f *testing.F) {
++	f.Add([]byte{})
++	f.Add(make([]byte, 8))
++
++	f.Fuzz(func(t *testing.T, data []byte) {
++		_, _ = ParseControl(data)
++	})
++}
+diff --git a/transport/raahsstp/internal/sstp/wire/wire.go b/transport/raahsstp/internal/sstp/wire/wire.go
+new file mode 100644
+index 0000000..a8576c5
+--- /dev/null
++++ b/transport/raahsstp/internal/sstp/wire/wire.go
+@@ -0,0 +1,188 @@
++// Package wire is the SSTP packet codec ([MS-SSTP]): the 4-octet packet header
++// that tells control packets from data packets, the control-message framing
++// (message type plus a list of attributes), and the crypto-binding attribute
++// layouts the handshake exchanges.
++//
++// SSTP runs over a TLS byte stream, so packets are length-delimited rather than
++// datagram-framed: every packet's header carries its total length, and ReadPacket
++// pulls exactly one packet off a stream. Every multi-byte field is big-endian.
++package wire
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++)
++
++// Version is the only SSTP version this implements (1.0).
++const Version = 0x10
++
++// HeaderLen is the fixed packet header: version, flags, and a 16-bit length.
++const HeaderLen = 4
++
++// flagControl is the low bit of the flags octet: set for a control packet, clear
++// for a data packet.
++const flagControl = 0x01
++
++// maxPacketLen is the largest an SSTP packet can be: the length field is 12 bits.
++const maxPacketLen = 0x0fff
++
++// Control message types ([MS-SSTP] section 2.2).
++const (
++	MsgCallConnectRequest = 0x0001
++	MsgCallConnectAck     = 0x0002
++	MsgCallConnectNak     = 0x0003
++	MsgCallConnected      = 0x0004
++	MsgCallAbort          = 0x0005
++	MsgCallDisconnect     = 0x0006
++	MsgCallDisconnectAck  = 0x0007
++	MsgEchoRequest        = 0x0008
++	MsgEchoResponse       = 0x0009
++)
++
++// Attribute IDs ([MS-SSTP] section 2.2.1).
++const (
++	AttrNoError                = 0x00
++	AttrEncapsulatedProtocolID = 0x01
++	AttrStatusInfo             = 0x02
++	AttrCryptoBinding          = 0x03
++	AttrCryptoBindingReq       = 0x04
++)
++
++// ProtocolPPP is the only encapsulated protocol SSTP defines.
++const ProtocolPPP = 0x0001
++
++// Cert-hash protocol bitmask values ([MS-SSTP] section 2.2.7).
++const (
++	CertHashSHA1   = 0x01
++	CertHashSHA256 = 0x02
++)
++
++// Fixed field sizes in the crypto-binding attributes.
++const (
++	NonceLen       = 32
++	CertHashLen    = 32
++	CompoundMACLen = 32
++)
++
++var (
++	// ErrMalformed reports a packet that is not well formed: a bad version, a
++	// length that disagrees with the buffer, or an attribute that runs off the end.
++	ErrMalformed = errors.New("sstp: malformed packet")
++	// ErrTooLong reports a payload that will not fit in SSTP's 12-bit length field.
++	ErrTooLong = errors.New("sstp: packet too long")
++)
++
++// ReadPacket reads exactly one SSTP packet from a stream, returning whether it is
++// a control packet and the bytes after the 4-octet header (a control message, or
++// a data packet's payload).
++func ReadPacket(r io.Reader) (control bool, body []byte, err error) {
++	var hdr [HeaderLen]byte
++	if _, err := io.ReadFull(r, hdr[:]); err != nil {
++		return false, nil, err
++	}
++	if hdr[0] != Version {
++		return false, nil, fmt.Errorf("%w: version %#x", ErrMalformed, hdr[0])
++	}
++	control = hdr[1]&flagControl != 0
++	length := int(binary.BigEndian.Uint16(hdr[2:4]) & maxPacketLen)
++	if length < HeaderLen {
++		return false, nil, ErrMalformed
++	}
++	body = make([]byte, length-HeaderLen)
++	if _, err := io.ReadFull(r, body); err != nil {
++		return false, nil, err
++	}
++	return control, body, nil
++}
++
++// encodePacket frames a body as an SSTP packet with the given control flag.
++func encodePacket(control bool, body []byte) ([]byte, error) {
++	total := HeaderLen + len(body)
++	if total > maxPacketLen {
++		return nil, ErrTooLong
++	}
++	out := make([]byte, total)
++	out[0] = Version
++	if control {
++		out[1] = flagControl
++	}
++	binary.BigEndian.PutUint16(out[2:4], uint16(total))
++	copy(out[HeaderLen:], body)
++	return out, nil
++}
++
++// EncodeData wraps a payload (a PPP frame) in an SSTP data packet.
++func EncodeData(payload []byte) ([]byte, error) {
++	return encodePacket(false, payload)
++}
++
++// Attribute is one control-message attribute: its ID and value (the value
++// excludes the 4-octet attribute header).
++type Attribute struct {
++	ID    byte
++	Value []byte
++}
++
++// encodeAttribute frames one attribute: a reserved octet, the ID, a 16-bit
++// length covering the whole attribute, then the value.
++func encodeAttribute(a Attribute) []byte {
++	total := 4 + len(a.Value)
++	out := make([]byte, total)
++	out[0] = 0 // reserved
++	out[1] = a.ID
++	binary.BigEndian.PutUint16(out[2:4], uint16(total))
++	copy(out[4:], a.Value)
++	return out
++}
++
++// EncodeControl builds a control packet from a message type and its attributes.
++func EncodeControl(msgType uint16, attrs []Attribute) ([]byte, error) {
++	body := make([]byte, 4)
++	binary.BigEndian.PutUint16(body[0:2], msgType)
++	binary.BigEndian.PutUint16(body[2:4], uint16(len(attrs)))
++	for _, a := range attrs {
++		body = append(body, encodeAttribute(a)...)
++	}
++	return encodePacket(true, body)
++}
++
++// ControlMessage is a decoded control packet.
++type ControlMessage struct {
++	Type       uint16
++	Attributes []Attribute
++}
++
++// ParseControl decodes a control message body (the bytes after the packet
++// header): the message type, the attribute count, and the attributes.
++func ParseControl(body []byte) (ControlMessage, error) {
++	if len(body) < 4 {
++		return ControlMessage{}, ErrMalformed
++	}
++	msg := ControlMessage{Type: binary.BigEndian.Uint16(body[0:2])}
++	num := int(binary.BigEndian.Uint16(body[2:4]))
++	b := body[4:]
++	for range num {
++		if len(b) < 4 {
++			return ControlMessage{}, ErrMalformed
++		}
++		length := int(binary.BigEndian.Uint16(b[2:4]) & maxPacketLen)
++		if length < 4 || length > len(b) {
++			return ControlMessage{}, ErrMalformed
++		}
++		msg.Attributes = append(msg.Attributes, Attribute{ID: b[1], Value: append([]byte(nil), b[4:length]...)})
++		b = b[length:]
++	}
++	return msg, nil
++}
++
++// Attribute returns the first attribute with the given ID, or false.
++func (m ControlMessage) Attribute(id byte) (Attribute, bool) {
++	for _, a := range m.Attributes {
++		if a.ID == id {
++			return a, true
++		}
++	}
++	return Attribute{}, false
++}
+diff --git a/transport/raahsstp/internal/sstp/wire/wire_test.go b/transport/raahsstp/internal/sstp/wire/wire_test.go
+new file mode 100644
+index 0000000..4818503
+--- /dev/null
++++ b/transport/raahsstp/internal/sstp/wire/wire_test.go
+@@ -0,0 +1,208 @@
++package wire
++
++import (
++	"bytes"
++	"encoding/binary"
++	"testing"
++)
++
++func TestDataPacketRoundTrip(t *testing.T) {
++	payload := []byte{0x00, 0x21, 0x45, 0x00, 0x00, 0x14}
++	pkt, err := EncodeData(payload)
++	if err != nil {
++		t.Fatal(err)
++	}
++	control, body, err := ReadPacket(bytes.NewReader(pkt))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if control {
++		t.Error("data packet marked as control")
++	}
++	if !bytes.Equal(body, payload) {
++		t.Errorf("body = %x, want %x", body, payload)
++	}
++}
++
++func TestControlPacketRoundTrip(t *testing.T) {
++	attrs := []Attribute{
++		{ID: AttrEncapsulatedProtocolID, Value: []byte{0x00, 0x01}},
++	}
++	pkt, err := EncodeControl(MsgCallConnectRequest, attrs)
++	if err != nil {
++		t.Fatal(err)
++	}
++	control, body, err := ReadPacket(bytes.NewReader(pkt))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !control {
++		t.Fatal("expected control packet")
++	}
++	msg, err := ParseControl(body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if msg.Type != MsgCallConnectRequest {
++		t.Errorf("type = %#x, want %#x", msg.Type, MsgCallConnectRequest)
++	}
++	if len(msg.Attributes) != 1 {
++		t.Fatalf("got %d attributes, want 1", len(msg.Attributes))
++	}
++	a := msg.Attributes[0]
++	if a.ID != AttrEncapsulatedProtocolID {
++		t.Errorf("attr ID = %#x, want %#x", a.ID, AttrEncapsulatedProtocolID)
++	}
++	if len(a.Value) != 2 || a.Value[0] != 0x00 || a.Value[1] != 0x01 {
++		t.Errorf("attr value = %x, want 0001", a.Value)
++	}
++}
++
++func TestMultipleAttributes(t *testing.T) {
++	attrs := []Attribute{
++		{ID: AttrEncapsulatedProtocolID, Value: []byte{0x00, 0x01}},
++		{ID: AttrCryptoBindingReq, Value: []byte{0x02, 0x02, 0x00, 0x00}},
++	}
++	pkt, err := EncodeControl(MsgCallConnectRequest, attrs)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, body, err := ReadPacket(bytes.NewReader(pkt))
++	if err != nil {
++		t.Fatal(err)
++	}
++	msg, err := ParseControl(body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(msg.Attributes) != 2 {
++		t.Fatalf("got %d attributes, want 2", len(msg.Attributes))
++	}
++	if msg.Attributes[0].ID != AttrEncapsulatedProtocolID {
++		t.Errorf("first attr = %#x, want %#x", msg.Attributes[0].ID, AttrEncapsulatedProtocolID)
++	}
++	if msg.Attributes[1].ID != AttrCryptoBindingReq {
++		t.Errorf("second attr = %#x, want %#x", msg.Attributes[1].ID, AttrCryptoBindingReq)
++	}
++}
++
++func TestCryptoBindingAttribute(t *testing.T) {
++	nonce := make([]byte, NonceLen+1)
++	for i := range nonce[:NonceLen] {
++		nonce[i] = byte(i)
++	}
++	certHash := make([]byte, CertHashLen+1)
++	for i := range certHash[:CertHashLen] {
++		certHash[i] = byte(255 - i)
++	}
++	compoundMAC := make([]byte, CompoundMACLen+1)
++	for i := range compoundMAC[:CompoundMACLen] {
++		compoundMAC[i] = 0xaa
++	}
++
++	val := make([]byte, 0, 1+1+2+NonceLen+CertHashLen+CompoundMACLen)
++	val = append(val, 0x02)
++	val = append(val, CertHashSHA256)
++	val = append(val, 0, 0)
++	val = append(val, nonce[:NonceLen]...)
++	val = append(val, certHash[:CertHashLen]...)
++	val = append(val, compoundMAC[:CompoundMACLen]...)
++
++	attrs := []Attribute{{ID: AttrCryptoBinding, Value: val}}
++	pkt, err := EncodeControl(MsgCallConnected, attrs)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, body, err := ReadPacket(bytes.NewReader(pkt))
++	if err != nil {
++		t.Fatal(err)
++	}
++	msg, err := ParseControl(body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if msg.Type != MsgCallConnected {
++		t.Errorf("type = %#x, want %#x", msg.Type, MsgCallConnected)
++	}
++	a, ok := msg.Attribute(AttrCryptoBinding)
++	if !ok {
++		t.Fatal("expected crypto binding attribute")
++	}
++	if len(a.Value) != 100 {
++		t.Fatalf("crypto binding value len = %d, want 100", len(a.Value))
++	}
++	if a.Value[0] != 0x02 {
++		t.Errorf("version = %#x, want 2", a.Value[0])
++	}
++	if a.Value[1] != CertHashSHA256 {
++		t.Errorf("hash type = %#x, want %#x", a.Value[1], CertHashSHA256)
++	}
++	if !bytes.Equal(a.Value[4:36], nonce[:NonceLen]) {
++		t.Error("nonce mismatch")
++	}
++	if !bytes.Equal(a.Value[36:68], certHash[:CertHashLen]) {
++		t.Error("cert hash mismatch")
++	}
++	if !bytes.Equal(a.Value[68:100], compoundMAC[:CompoundMACLen]) {
++		t.Error("compound MAC mismatch")
++	}
++}
++
++func TestAttributeMethod(t *testing.T) {
++	msg := ControlMessage{
++		Type: MsgCallConnectAck,
++		Attributes: []Attribute{
++			{ID: AttrNoError, Value: []byte{0, 0, 0, 0}},
++			{ID: AttrEncapsulatedProtocolID, Value: []byte{0, 1}},
++		},
++	}
++	a, ok := msg.Attribute(AttrEncapsulatedProtocolID)
++	if !ok {
++		t.Fatal("expected to find attribute")
++	}
++	if a.ID != AttrEncapsulatedProtocolID {
++		t.Errorf("id = %#x", a.ID)
++	}
++	_, ok = msg.Attribute(AttrCryptoBinding)
++	if ok {
++		t.Error("unexpectedly found crypto binding attr")
++	}
++}
++
++func TestMalformedPackets(t *testing.T) {
++	t.Run("short header", func(t *testing.T) {
++		_, _, err := ReadPacket(bytes.NewReader([]byte{Version}))
++		if err == nil {
++			t.Error("expected error for short header")
++		}
++	})
++	t.Run("bad version", func(t *testing.T) {
++		_, _, err := ReadPacket(bytes.NewReader([]byte{0xff, 0, 0, 4, 0}))
++		if err == nil {
++			t.Error("expected error for bad version")
++		}
++	})
++	t.Run("length below header", func(t *testing.T) {
++		_, _, err := ReadPacket(bytes.NewReader([]byte{Version, 0, 0, 2}))
++		if err == nil {
++			t.Error("expected error for short length")
++		}
++	})
++
++	if _, err := EncodeData(make([]byte, 0x1000)); err != ErrTooLong {
++		t.Error("expected ErrTooLong for oversized payload")
++	}
++
++	if _, err := ParseControl([]byte{0, 1}); err != ErrMalformed {
++		t.Error("expected ErrMalformed for short control body")
++	}
++
++	// Malformed attribute inside a well-formed control body.
++	body := make([]byte, 6)
++	binary.BigEndian.PutUint16(body[0:2], MsgCallConnectRequest)
++	binary.BigEndian.PutUint16(body[2:4], 1) // 1 attribute
++	binary.BigEndian.PutUint16(body[4:6], 1) // attribute length=1 (<4)
++	if _, err := ParseControl(body); err != ErrMalformed {
++		t.Error("expected ErrMalformed for short attribute")
++	}
++}
+diff --git a/transport/raahsstp/session.go b/transport/raahsstp/session.go
+new file mode 100644
+index 0000000..f205f2a
+--- /dev/null
++++ b/transport/raahsstp/session.go
+@@ -0,0 +1,362 @@
++// Package raahsstp implements a packet-level SSTP client over protected TCP.
++package raahsstp
++
++import (
++	"context"
++	"crypto/tls"
++	"crypto/x509"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"regexp"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++	"unicode/utf8"
++
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/mschap"
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/ppp"
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/sstp"
++	"github.com/sagernet/sing-box/transport/raahsstp/internal/sstp/wire"
++)
++
++const (
++	tunnelMTU        = 1400
++	handshakeTimeout = 20 * time.Second
++	writeTimeout     = 10 * time.Second
++)
++
++var dnsLabel = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
++
++type Config struct {
++	Server   string
++	Port     int
++	SNI      string
++	Username string
++	Password string
++	CACerts  []byte
++	DialConn func(context.Context, string, string) (net.Conn, error)
++}
++
++type Result struct {
++	LocalIP net.IP
++	PeerIP  net.IP
++	DNS     []net.IP
++	MTU     int
++}
++
++type Session struct {
++	conn       *tls.Conn
++	ppp        *ppp.Session
++	password   string
++	nonce      []byte
++	bound      bool
++	negotiated chan Result
++	ready      atomic.Bool
++	receive    chan []byte
++	done       chan struct{}
++	closeOnce  sync.Once
++	writeMu    sync.Mutex
++	closeErr   error
++}
++
++func validHost(host string) bool {
++	if ip, err := netip.ParseAddr(host); err == nil {
++		return ip.Zone() == ""
++	}
++	if len(host) == 0 || len(host) > 253 {
++		return false
++	}
++	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
++		if !dnsLabel.MatchString(label) {
++			return false
++		}
++	}
++	return true
++}
++
++func (c Config) Validate() error {
++	if !validHost(c.Server) || c.SNI != "" && !validHost(c.SNI) {
++		return errors.New("SSTP requires a valid server host and TLS hostname")
++	}
++	if c.Port < 0 || c.Port > 65535 {
++		return errors.New("SSTP port must be between 1 and 65535")
++	}
++	if c.Username == "" || len(c.Username) > 255 || !utf8.ValidString(c.Username) ||
++		strings.ContainsAny(c.Username, "\x00\r\n") || c.Password == "" ||
++		len(c.Password) > 1024 || !utf8.ValidString(c.Password) {
++		return errors.New("SSTP requires valid username and password")
++	}
++	_, err := c.tlsConfig()
++	return err
++}
++
++func (c Config) tlsConfig() (*tls.Config, error) {
++	host := c.SNI
++	if host == "" {
++		host = c.Server
++	}
++	config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host}
++	if len(c.CACerts) > 0 {
++		roots := x509.NewCertPool()
++		if !roots.AppendCertsFromPEM(c.CACerts) {
++			return nil, errors.New("SSTP TLS certificate must be a PEM certificate")
++		}
++		config.RootCAs = roots
++	}
++	return config, nil
++}
++
++func Dial(ctx context.Context, config Config) (*Session, Result, error) {
++	if err := config.Validate(); err != nil {
++		return nil, Result{}, err
++	}
++	if config.DialConn == nil {
++		return nil, Result{}, errors.New("SSTP requires a protected transport dialer")
++	}
++	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
++	defer cancel()
++	if config.Port == 0 {
++		config.Port = 443
++	}
++	address := net.JoinHostPort(config.Server, strconv.Itoa(config.Port))
++	raw, err := config.DialConn(ctx, "tcp", address)
++	if err != nil {
++		return nil, Result{}, fmt.Errorf("SSTP TCP dial: %w", err)
++	}
++	tlsConfig, _ := config.tlsConfig()
++	tlsConn := tls.Client(raw, tlsConfig)
++	session := &Session{
++		conn: tlsConn, password: config.Password, done: make(chan struct{}),
++		negotiated: make(chan Result, 1), receive: make(chan []byte, 256),
++	}
++	stop := context.AfterFunc(ctx, func() { session.finish(ctx.Err()) })
++	defer stop()
++	success := false
++	defer func() {
++		if !success {
++			_ = session.Close()
++		}
++	}()
++	deadline, _ := ctx.Deadline()
++	if err := tlsConn.SetDeadline(deadline); err != nil {
++		return nil, Result{}, fmt.Errorf("SSTP transport deadline: %w", err)
++	}
++	if err := tlsConn.HandshakeContext(ctx); err != nil {
++		return nil, Result{}, fmt.Errorf("SSTP TLS handshake: %w", contextError(ctx, err))
++	}
++	host := tlsConfig.ServerName
++	if config.Port != 443 || strings.Contains(host, ":") {
++		host = net.JoinHostPort(host, strconv.Itoa(config.Port))
++	}
++	if err := sstp.HTTPHandshake(tlsConn, host); err != nil {
++		return nil, Result{}, fmt.Errorf("SSTP HTTP handshake: %w", contextError(ctx, err))
++	}
++	if err := sstp.SendCallConnectRequest(tlsConn); err != nil {
++		return nil, Result{}, fmt.Errorf("SSTP connect request: %w", contextError(ctx, err))
++	}
++	session.nonce, err = sstp.ReadCallConnectAck(tlsConn)
++	if err != nil {
++		return nil, Result{}, fmt.Errorf("SSTP connect response: %w", contextError(ctx, err))
++	}
++
++	session.ppp = ppp.New(config.Username, config.Password, session, session)
++	session.ppp.SetMRU(tunnelMTU)
++	session.ppp.Start()
++	go session.readLoop()
++
++	select {
++	case result := <-session.negotiated:
++		if !stop() {
++			return nil, Result{}, ctx.Err()
++		}
++		if err := tlsConn.SetDeadline(time.Time{}); err != nil {
++			return nil, Result{}, err
++		}
++		session.ready.Store(true)
++		go session.keepAlive()
++		success = true
++		return session, result, nil
++	case <-session.done:
++		return nil, Result{}, session.closeErr
++	case <-ctx.Done():
++		return nil, Result{}, ctx.Err()
++	}
++}
++
++func contextError(ctx context.Context, err error) error {
++	if cause := ctx.Err(); cause != nil {
++		return cause
++	}
++	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
++		return context.DeadlineExceeded
++	}
++	return err
++}
++
++func (s *Session) ReadIP(buffer []byte) (int, error) {
++	select {
++	case <-s.done:
++		return 0, s.closeErr
++	case packet := <-s.receive:
++		if len(packet) > len(buffer) {
++			return 0, io.ErrShortBuffer
++		}
++		return copy(buffer, packet), nil
++	}
++}
++
++func (s *Session) WriteIP(packet []byte) error {
++	if len(packet) < 20 || len(packet) > tunnelMTU || packet[0]>>4 != 4 {
++		return errors.New("SSTP requires an IPv4 packet within the tunnel MTU")
++	}
++	err := s.SendPPP(ppp.EncapsulateIP(packet))
++	if err != nil {
++		s.finish(err)
++	}
++	return err
++}
++
++func (s *Session) Wait() error {
++	<-s.done
++	return s.closeErr
++}
++
++func (s *Session) Close() error {
++	s.finish(net.ErrClosed)
++	return nil
++}
++
++func (s *Session) finish(err error) {
++	s.closeOnce.Do(func() {
++		s.closeErr = err
++		close(s.done)
++		_ = s.conn.NetConn().Close()
++	})
++}
++
++func (s *Session) writePacket(packet []byte) error {
++	s.writeMu.Lock()
++	defer s.writeMu.Unlock()
++	select {
++	case <-s.done:
++		return s.closeErr
++	default:
++	}
++	if s.ready.Load() {
++		if err := s.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
++			return err
++		}
++	}
++	_, err := s.conn.Write(packet)
++	return err
++}
++
++func (s *Session) SendPPP(frame []byte) error {
++	packet, err := wire.EncodeData(frame)
++	if err != nil {
++		return err
++	}
++	return s.writePacket(packet)
++}
++
++func (s *Session) Authenticated(response [mschap.NTResponseLen]byte) {
++	certificate := s.conn.ConnectionState().PeerCertificates[0]
++	hlak := mschap.ClientHLAK(s.password, response)
++	packet, err := sstp.BuildCallConnected(s.nonce, certificate.Raw, hlak)
++	if err == nil {
++		err = s.writePacket(packet)
++	}
++	if err != nil {
++		s.finish(fmt.Errorf("SSTP crypto binding: %w", err))
++		return
++	}
++	s.bound = true
++}
++
++func (s *Session) NetworkUp(config ppp.IPConfig) {
++	if !s.bound {
++		s.finish(errors.New("SSTP PPP authentication is required"))
++		return
++	}
++	if config.LocalIP.To4() == nil || config.LocalIP.IsUnspecified() ||
++		config.LocalIP.IsMulticast() || config.LocalIP.IsLoopback() {
++		s.finish(errors.New("SSTP server did not assign a usable IPv4 address"))
++		return
++	}
++	s.negotiated <- Result{LocalIP: config.LocalIP, PeerIP: config.PeerIP, DNS: config.DNS, MTU: tunnelMTU}
++}
++
++func (s *Session) Closed(err error) { s.finish(err) }
++
++func (s *Session) readLoop() {
++	for {
++		control, body, err := wire.ReadPacket(s.conn)
++		if err != nil {
++			s.finish(fmt.Errorf("SSTP receive: %w", err))
++			return
++		}
++		if control {
++			err = s.handleControl(body)
++			if err != nil {
++				s.finish(err)
++				return
++			}
++			continue
++		}
++		if packet, ok := ppp.IsIP(body); ok {
++			if s.ready.Load() && packet[0]>>4 == 4 {
++				select {
++				case s.receive <- packet:
++				default:
++					// Dropping data on a full queue keeps PPP control live.
++				}
++			}
++			continue
++		}
++		s.ppp.Receive(body)
++	}
++}
++
++func (s *Session) handleControl(body []byte) error {
++	message, err := wire.ParseControl(body)
++	if err != nil {
++		return err
++	}
++	switch message.Type {
++	case wire.MsgCallDisconnect:
++		reply, _ := wire.EncodeControl(wire.MsgCallDisconnectAck, nil)
++		_ = s.writePacket(reply)
++		return errors.New("SSTP server disconnected")
++	case wire.MsgCallAbort, wire.MsgCallConnectNak:
++		return errors.New("SSTP server terminated the call")
++	case wire.MsgEchoRequest:
++		reply, _ := wire.EncodeControl(wire.MsgEchoResponse, nil)
++		return s.writePacket(reply)
++	default:
++		return nil
++	}
++}
++
++func (s *Session) keepAlive() {
++	ticker := time.NewTicker(30 * time.Second)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-s.done:
++			return
++		case <-ticker.C:
++			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++			err := s.ppp.SendEcho(ctx)
++			cancel()
++			if err != nil {
++				s.finish(fmt.Errorf("SSTP keepalive: %w", err))
++				return
++			}
++		}
++	}
++}
+diff --git a/transport/raahsstp/session_test.go b/transport/raahsstp/session_test.go
+new file mode 100644
+index 0000000..8152fd8
+--- /dev/null
++++ b/transport/raahsstp/session_test.go
+@@ -0,0 +1,119 @@
++package raahsstp
++
++import (
++	"bytes"
++	"context"
++	"encoding/binary"
++	"errors"
++	"net"
++	"os"
++	"testing"
++	"time"
++)
++
++func TestSSTPHandshakeObservesCallerDeadline(t *testing.T) {
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	go func() {
++		conn, err := listener.Accept()
++		if err == nil {
++			defer conn.Close()
++			buffer := make([]byte, 4096)
++			for {
++				if _, err := conn.Read(buffer); err != nil {
++					break
++				}
++			}
++		}
++	}()
++	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
++	defer cancel()
++	dialer := net.Dialer{}
++	config := Config{
++		Server: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port,
++		Username: "fixture", Password: "test-only", DialConn: dialer.DialContext,
++	}
++	if _, _, err := Dial(ctx, config); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("SSTP dial error = %v, want caller deadline", err)
++	}
++}
++
++func TestSSTPAgainstSoftEther(t *testing.T) {
++	certPath := os.Getenv("RAAH_SSTP_FIXTURE_CERT")
++	if certPath == "" {
++		t.Skip("set RAAH_SSTP_FIXTURE_CERT to exercise the local SoftEther oracle")
++	}
++	cert, err := os.ReadFile(certPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
++	defer cancel()
++	dialer := net.Dialer{}
++	config := Config{
++		Server: "127.0.0.1", Port: 1443, SNI: "sstp.raah.test",
++		Username: "sstpuser", Password: "sstppass", CACerts: cert, DialConn: dialer.DialContext,
++	}
++	session, result, err := Dial(ctx, config)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer session.Close()
++	if result.LocalIP.To4() == nil || result.LocalIP.IsUnspecified() || result.PeerIP.To4() == nil {
++		t.Fatalf("missing IPCP addresses: %+v", result)
++	}
++	request := echoRequest(result.LocalIP.To4(), result.PeerIP.To4())
++	if err := session.WriteIP(request); err != nil {
++		t.Fatal(err)
++	}
++	stop := context.AfterFunc(ctx, func() { _ = session.Close() })
++	defer stop()
++	buffer := make([]byte, 65535)
++	for {
++		n, err := session.ReadIP(buffer)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if n != len(request) || buffer[9] != 1 || buffer[20] != 0 {
++			continue
++		}
++		if !bytes.Equal(buffer[12:16], request[16:20]) ||
++			!bytes.Equal(buffer[16:20], request[12:16]) ||
++			!bytes.Equal(buffer[24:n], request[24:]) {
++			t.Fatalf("unexpected ICMP echo response: %x", buffer[:n])
++		}
++		break
++	}
++	config.SNI = "different.raah.test"
++	if mismatch, _, err := Dial(ctx, config); err == nil {
++		_ = mismatch.Close()
++		t.Fatal("SSTP connection unexpectedly accepted a certificate for a different host")
++	}
++}
++
++func echoRequest(source, target net.IP) []byte {
++	packet := make([]byte, 20+8+4)
++	packet[0], packet[8], packet[9] = 0x45, 64, 1
++	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
++	copy(packet[12:16], source)
++	copy(packet[16:20], target)
++	binary.BigEndian.PutUint16(packet[10:12], checksum(packet[:20]))
++	packet[20], packet[24], packet[27] = 8, 0x88, 1
++	copy(packet[28:], "raah")
++	binary.BigEndian.PutUint16(packet[22:24], checksum(packet[20:]))
++	return packet
++}
++
++func checksum(data []byte) uint16 {
++	var sum uint32
++	for i := 0; i < len(data); i += 2 {
++		sum += uint32(binary.BigEndian.Uint16(data[i : i+2]))
++	}
++	for sum>>16 != 0 {
++		sum = (sum & 0xffff) + (sum >> 16)
++	}
++	return ^uint16(sum)
++}

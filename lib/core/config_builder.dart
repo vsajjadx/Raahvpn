@@ -1,0 +1,259 @@
+import 'dart:convert';
+
+import 'models.dart';
+
+class ConfigBuilder {
+  static Map<String, dynamic> build(
+    VpnProfile profile,
+    VpnSettings settings, {
+    required String platform,
+  }) {
+    if (settings.mtu < 1280 || settings.mtu > 9000) {
+      throw const FormatException('MTU must be between 1280 and 9000.');
+    }
+    if (settings.routingMode != RoutingMode.all && settings.apps.isEmpty) {
+      throw const FormatException(
+        'Select at least one app to use split tunneling.',
+      );
+    }
+    final config = Map<String, dynamic>.from(
+      jsonDecode(jsonEncode(profile.config)) as Map,
+    );
+    final outbounds = (config['outbounds'] as List? ?? [])
+        .map((x) => Map<String, dynamic>.from(x as Map))
+        .toList();
+    final endpoints = (config['endpoints'] as List? ?? [])
+        .map((x) => Map<String, dynamic>.from(x as Map))
+        .toList();
+    final nodes = [...outbounds, ...endpoints];
+    for (final node in nodes.where((node) => node['type'] == 'tor')) {
+      if (node.keys.any((key) => key != 'type' && key != 'tag')) {
+        throw const FormatException('Tor profiles only accept type and tag.');
+      }
+    }
+    if (nodes.any(
+      (node) =>
+          node['type'] == 'openconnect' &&
+          ['csd', 'hip', 'tncc'].any(
+            (hook) =>
+                node[hook] is Map &&
+                ((node[hook] as Map)['wrapper_path']?.toString().isNotEmpty ??
+                    false),
+          ),
+    )) {
+      throw const FormatException(
+        'External OpenConnect wrappers are unsupported.',
+      );
+    }
+    final route = Map<String, dynamic>.from(config['route'] as Map? ?? {});
+    final selected =
+        nodes
+            .where((x) => x['type'] == 'selector' || x['type'] == 'urltest')
+            .firstOrNull ??
+        nodes
+            .where(
+              (x) =>
+                  !{'direct', 'block', 'dns', 'shadowtls'}.contains(x['type']),
+            )
+            .firstOrNull;
+    if (selected == null) {
+      throw const FormatException('The configuration has no usable outbound.');
+    }
+    final target = route['final'] as String? ?? selected['tag'] as String;
+    if (!nodes.any((x) => x['tag'] == target)) {
+      throw const FormatException(
+        'route.final must reference an existing outbound.',
+      );
+    }
+    outbounds.add({'type': 'direct', 'tag': 'raah-direct'});
+    config['outbounds'] = outbounds;
+    final inbounds = (config['inbounds'] as List? ?? [])
+        .map((x) => Map<String, dynamic>.from(x as Map))
+        .toList();
+    if (inbounds.any((x) => x['type'] == 'tun' || x['tag'] == 'raah-tun')) {
+      throw const FormatException(
+        'Remove the extra TUN inbound from the configuration.',
+      );
+    }
+    inbounds.add({
+      'type': 'tun',
+      'tag': 'raah-tun',
+      'interface_name': platform == 'windows' ? 'Raah' : 'tun0',
+      // Capture IPv6 even when disabled, then reject it below to prevent a leak.
+      'address': ['172.28.0.1/30', 'fdfe:dcba:9876::1/126'],
+      'mtu': settings.mtu,
+      'auto_route': true,
+      'strict_route': settings.strictRoute,
+      'stack': 'mixed', 'dns_mode': 'hijack',
+      'dns_address': ['172.28.0.2', 'fdfe:dcba:9876::2'],
+    });
+    config['inbounds'] = inbounds;
+    final rules = <Map<String, dynamic>>[
+      {'action': 'sniff'},
+      {'protocol': 'dns', 'action': 'hijack-dns'},
+      if (!settings.ipv6) {'ip_version': 6, 'action': 'reject'},
+    ];
+    if (platform == 'windows' && settings.routingMode != RoutingMode.all) {
+      final paths = <String>[], names = <String>[];
+      for (final app in settings.apps) {
+        final value = app.path?.trim().isNotEmpty == true
+            ? app.path!.trim()
+            : app.id.trim();
+        if (value.contains('\\') || value.contains('/')) {
+          if (!RegExp(r'^[A-Za-z]:[\\/]').hasMatch(value) ||
+              !value.toLowerCase().endsWith('.exe')) {
+            throw const FormatException(
+              'Enter the full path to the Windows executable.',
+            );
+          }
+          paths.add(value);
+        } else {
+          if (!RegExp(
+            r'^[^\\/:*?"<>|]+\.exe$',
+            caseSensitive: false,
+          ).hasMatch(value)) {
+            throw const FormatException(
+              'The Windows app name must end in .exe.',
+            );
+          }
+          names.add(value);
+        }
+      }
+      final matches = <Map<String, dynamic>>[
+        if (paths.isNotEmpty) {'process_path': paths},
+        if (names.isNotEmpty) {'process_name': names},
+      ];
+      rules.add({
+        'type': 'logical',
+        'mode': 'or',
+        'rules': matches,
+        'invert': settings.routingMode == RoutingMode.include,
+        'action': 'route',
+        'outbound': 'raah-direct',
+      });
+      route['find_process'] = true;
+    }
+    if (platform == 'android' && settings.routingMode != RoutingMode.all) {
+      for (final app in settings.apps) {
+        if (!RegExp(r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$')
+            .hasMatch(app.id)) {
+          throw const FormatException('Invalid Android package ID.');
+        }
+      }
+    }
+    if (settings.bypassLan) {
+      rules.add({
+        'ip_is_private': true,
+        'action': 'route',
+        'outbound': 'raah-direct',
+      });
+    }
+    final existingRules = route['rules'];
+    if (existingRules != null && existingRules is! List) {
+      throw const FormatException('route.rules must be an array.');
+    }
+    route['rules'] = [...rules, ...existingRules as List? ?? []];
+    route['final'] = target;
+    // The Android platform protect(fd) callback is installed by sing-box only
+    // when auto_detect_interface is enabled. Otherwise outbound sockets can
+    // re-enter our own VPN instead of reaching the physical network.
+    if (platform == 'windows' || platform == 'android') {
+      route['auto_detect_interface'] = true;
+    }
+    final dns = config['dns'];
+    if (dns != null && dns is! Map) {
+      throw const FormatException('dns must be a JSON object.');
+    }
+    final dnsMap = Map<String, dynamic>.from(dns as Map? ?? {});
+    final servers = (dnsMap['servers'] as List? ?? [])
+        .map((x) => Map<String, dynamic>.from(x as Map))
+        .toList();
+    if (servers.any((x) => (x['tag']?.toString() ?? '').startsWith('raah-'))) {
+      throw const FormatException(
+        'Use imported DNS tags that do not start with raah-.',
+      );
+    }
+    // Resolve the proxy hostname without a dependency cycle, over encrypted DNS
+    // to a fixed IP. The resolver for application traffic travels through VPN.
+    servers.add({
+      'type': 'tls',
+      'tag': 'raah-bootstrap',
+      'server': '1.1.1.1',
+      'server_port': 853,
+      'tls': {'enabled': true, 'server_name': 'cloudflare-dns.com'},
+      // DNS transports dial directly when detour is omitted. sing-box 1.14
+      // rejects a detour to an otherwise unconfigured direct outbound at start.
+    });
+    if (dns == null ||
+        dns['servers'] == null ||
+        ((dns)['servers'] as List).isEmpty) {
+      final uri = _dnsUri(settings);
+      final host = uri.host;
+      final ipLiteral =
+          host.contains(':') ||
+          RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(host);
+      servers.insert(0, {
+        'type': 'https',
+        'tag': 'raah-dns',
+        'server': host,
+        'server_port': uri.hasPort ? uri.port : 443,
+        'path': uri.path.isEmpty ? '/dns-query' : uri.path,
+        'tls': {'enabled': true, 'server_name': host},
+        if (!ipLiteral) 'domain_resolver': 'raah-bootstrap',
+        'detour': target,
+      });
+      dnsMap['final'] = 'raah-dns';
+      dnsMap['strategy'] = settings.ipv6 ? 'prefer_ipv4' : 'ipv4_only';
+    }
+    if (nodes.any((node) => node['type'] == 'tor' && node['tag'] == target)) {
+      final fake = servers.whereType<Map>()
+          .where((server) => server['type'] == 'fakeip').firstOrNull;
+      final fakeTag = fake?['tag'] as String? ?? 'raah-tor-onion';
+      if (fake == null) {
+        servers.add({
+          'type': 'fakeip',
+          'tag': fakeTag,
+          'inet4_range': '198.18.0.0/15',
+          if (settings.ipv6) 'inet6_range': 'fc00::/18',
+        });
+      }
+      dnsMap['rules'] = [
+        {
+          'domain_suffix': ['.onion'],
+          'query_type': [if (settings.ipv6) 'AAAA', 'A'],
+          'action': 'route',
+          'server': fakeTag,
+        },
+        {'domain_suffix': ['.onion'], 'action': 'reject'},
+        ...dnsMap['rules'] as List? ?? [],
+      ];
+    }
+    dnsMap['servers'] = servers;
+    config['dns'] = dnsMap;
+    route.putIfAbsent('default_domain_resolver', () => 'raah-bootstrap');
+    config['route'] = route;
+    config['log'] = {'level': 'warn', 'timestamp': true};
+    return config;
+  }
+
+  static Uri _dnsUri(VpnSettings settings) {
+    final text = switch (settings.dns) {
+      DnsProvider.cloudflare => 'https://1.1.1.1/dns-query',
+      DnsProvider.quad9 => 'https://9.9.9.9/dns-query',
+      DnsProvider.custom => settings.customDns.trim(),
+    };
+    final uri = Uri.tryParse(text);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.hasPort && (uri.port < 1 || uri.port > 65535))) {
+      throw const FormatException(
+        'Enter a valid HTTPS URL for custom DNS, without credentials or a query.',
+      );
+    }
+    return uri;
+  }
+}

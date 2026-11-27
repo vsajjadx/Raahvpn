@@ -1,0 +1,4 @@
+/web/*
+!/web/.keep
+/*.syso
+/browser-harness-calls.json

@@ -1,0 +1,5 @@
+WFP types/constants adapted from SagerNet/sing-tun
+https://github.com/SagerNet/sing-tun/tree/040db71fcd33/internal/winsys
+Version v0.9.7-0.20261023115432-040db71fcd33
+GPL-3.0-or-later; see project LICENSE.
+Original package name winsys renamed wfp. API wrappers added locally.

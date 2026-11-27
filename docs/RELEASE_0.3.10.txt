@@ -1,0 +1,27 @@
+Raah VPN 0.3.10 - Android HTTPS probe fixes
+
+Two concrete failures in Android Real Delay were corrected:
+1. Bind the local control socket to loopback before VpnService.protect(Socket).
+   An unbound Java Socket may have no native file descriptor yet. Protection
+   could fail before the request reached the engine, including list probes
+   performed while a VPN service was active.
+2. Preserve the engine context in the sing-box Clash delay handler. The old
+   background context discarded the configured certificate store and time
+   source. Android loads its system CA store through JNI, so tests must retain
+   that context. TLS verification remains enabled; untrusted certificates fail.
+
+Failures now carry safe stage codes and an explanation. Active failure details
+are visible under the test button and retained in connection logs. The message
+vanishes after a successful retest. No server credentials or raw error bodies
+are displayed. Existing profiles and settings are preserved.
+
+Validation includes a failing-then-passing core trust-store regression, rejection
+of an unrelated CA, and actual generated VLESS Reality HTTPS tests for Android
+and Windows configs with and without Vision. Incorrect UUIDs fail. These tests
+run on Linux; an Android device was not available for physical TUN verification.
+The fixes above are proven probe defects, not proof that every reported device
+connectivity failure is resolved. Cloud direct TCP is restricted, so refusal of
+supplied servers from that environment is not evidence of server health.
+
+Source modification: patches/sing-box-1.14.4-clash-delay-context.patch.
+Use scripts/build_android_core.sh to verify upstream source and apply the patch.

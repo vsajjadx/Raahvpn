@@ -1,0 +1,13 @@
+Raah VPN 0.3.6 - Windows engine diagnostics
+
+Capture a bounded 32 KiB tail of engine stdout/stderr in memory during
+configuration validation and execution. Only fixed diagnostic categories
+and the numeric exit code are exposed, never raw output or credentials.
+Known messages distinguish permission, tunnel adapter, local port, DNS,
+network interface and missing DLL failures. Unknown failures retain the
+exit code. Both startup failure paths use the same diagnostic formatter.
+
+The connection failure reported on the user's Windows machine has not
+been reproduced locally. This release improves diagnosis; it is not a
+verified fix for that connection failure. No tunnel settings or firewall
+policies were changed. Native Windows execution remains untested.

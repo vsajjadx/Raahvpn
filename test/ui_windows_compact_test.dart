@@ -1,0 +1,123 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:raah/app.dart';
+import 'package:raah/core/controller.dart';
+import 'package:raah/core/latency.dart';
+import 'package:raah/core/runtime_web.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  testWidgets(
+    'Windows compact window keeps profile and navigation controls in reach',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(338, 296);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final runtime = _TestTunnel();
+      final controller = VpnController(
+        runtime: runtime,
+        countryProbe: () async => 'JP',
+        latencyProbe: (_) async =>
+            const LatencyResult(state: 'ok', milliseconds: 42),
+      );
+      await controller.initialize();
+      await controller.importProfiles(
+        'trojan://password@vpn.example.com:443#Seoul',
+      );
+      await controller.importProfiles(
+        'trojan://password@vpn2.example.com:443#Tokyo',
+      );
+      await tester.pumpWidget(RaahApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('Connect').hitTestable(), findsOneWidget);
+      expect(find.byTooltip('Import QR code').hitTestable(), findsOneWidget);
+      expect(
+        find.byTooltip('Add profile or subscription').hitTestable(),
+        findsOneWidget,
+      );
+      final fastest = find.widgetWithText(OutlinedButton, 'Fastest server');
+      expect(fastest.hitTestable(), findsOneWidget);
+      expect(
+        tester.getTopLeft(fastest).dy,
+        greaterThan(tester.getBottomLeft(find.byTooltip('Connect')).dy),
+      );
+      await tester.tap(find.byTooltip('Choose server').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Tokyo').last.hitTestable());
+      await tester.pumpAndSettle();
+      expect(controller.selectedProfile?.name, 'Tokyo');
+      await tester.tap(find.byTooltip('Menu').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Apps').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Back to connection').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Connect').hitTestable(), findsOneWidget);
+      final flag = find.byWidgetPredicate(
+        (widget) =>
+            widget is Image &&
+            widget.image is AssetImage &&
+            (widget.image as AssetImage).assetName == 'assets/flags/jp.png',
+      );
+      expect(flag, findsNothing);
+      await tester.tap(find.byTooltip('Connect').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('Connected'), findsOneWidget);
+      final background = find.byKey(
+        const ValueKey('connection-country-background'),
+      );
+      expect(background, findsOneWidget);
+      expect(
+        (tester.widget<Image>(background).image as AssetImage).assetName,
+        'assets/flags/jp.png',
+      );
+      expect(flag.hitTestable(), findsOneWidget);
+      await tester.tap(find.byTooltip('Choose server').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Seoul').last.hitTestable());
+      await tester.pumpAndSettle();
+      expect(controller.connectionProfile?.name, 'Seoul');
+      expect(controller.status.isConnected, isTrue);
+      await tester.tap(find.byTooltip('Disconnect').hitTestable());
+      await tester.pumpAndSettle();
+      expect(flag, findsNothing);
+      runtime.error = 'The VPN engine stopped. (Engine exit code 1.)';
+      await tester.tap(find.byTooltip('Connect').hitTestable());
+      await tester.pumpAndSettle();
+      final diagnostic = find.text(runtime.error!);
+      expect(diagnostic.hitTestable(), findsOneWidget);
+      expect(tester.getBottomLeft(diagnostic).dy, lessThan(296));
+      expect(
+        tester.getTopLeft(diagnostic).dy,
+        lessThan(tester.getTopLeft(find.byTooltip('Choose server')).dy),
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      controller.dispose();
+    },
+  );
+}
+
+class _TestTunnel extends PreviewVpnRuntime {
+  String? error;
+  @override
+  Future<EngineCapabilities> capabilities() async =>
+      const EngineCapabilities(available: true, version: '1.14.4');
+
+  @override
+  Future<VpnStatus> connect({
+    required String config,
+    required String appsMode,
+    required List<String> packages,
+  }) async => error == null
+      ? VpnStatus(state: 'connected', startedAt: DateTime.now())
+      : VpnStatus(state: 'error', message: error);
+}

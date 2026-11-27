@@ -1,0 +1,68 @@
+{
+  "engine_version": "1.14.4",
+  "outbounds_source": "ProfileImporter.parse",
+  "scope": "Localhost TCP payloads; verified local TLS; no TUN, host routes, system proxy or public network",
+  "results": [
+    {
+      "protocol": "VLESS",
+      "pass": true,
+      "duration_ms": 717.73
+    },
+    {
+      "protocol": "VMess",
+      "pass": true,
+      "duration_ms": 645.4
+    },
+    {
+      "protocol": "Shadowsocks",
+      "pass": true,
+      "duration_ms": 759.96
+    },
+    {
+      "protocol": "Trojan",
+      "pass": true,
+      "duration_ms": 560.15
+    },
+    {
+      "protocol": "AnyTLS",
+      "pass": true,
+      "duration_ms": 676.49
+    },
+    {
+      "protocol": "Hysteria 1",
+      "pass": true,
+      "duration_ms": 608.84
+    },
+    {
+      "protocol": "Hysteria 2",
+      "pass": true,
+      "duration_ms": 650.42
+    },
+    {
+      "protocol": "TUIC",
+      "pass": true,
+      "duration_ms": 616.57
+    },
+    {
+      "protocol": "HTTP",
+      "pass": true,
+      "duration_ms": 752.31
+    },
+    {
+      "protocol": "SOCKS",
+      "pass": true,
+      "duration_ms": 563.64
+    },
+    {
+      "protocol": "Snell 4",
+      "pass": true,
+      "duration_ms": 534.05
+    },
+    {
+      "protocol": "Snell 6",
+      "pass": true,
+      "duration_ms": 772.21
+    }
+  ],
+  "measurement": "duration_ms includes import, process startup and cleanup; not VPN latency"
+}

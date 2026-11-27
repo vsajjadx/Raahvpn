@@ -1,0 +1,10 @@
+{
+  "file": "raah-0.3.10-android-arm64.apk",
+  "size": 37053764,
+  "sha256": "db4db88156c173e16ba61226c6a910d9f631da5549b0de0f0aa62862fc9762bb",
+  "embeddedCoreSha256": "059f87f83645dda24f322b9843d5bfe747a01695f0d857de5f163ee3a95f8f25",
+  "engineCheck": "APK engine matches patched AAR after standard NDK strip --strip-unneeded",
+  "flutterTests": 98,
+  "analyzer": "passed",
+  "physicalAndroidTest": false
+}

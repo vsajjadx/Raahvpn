@@ -1,0 +1,45 @@
+Raah Android 0.2.0 development build verification
+
+Package dev.raah.raah; versionName0.2.0; versionCode2 in every split and combined APK.
+Android API24minimum (Android7), API36compile/target. Release optimized, non-debuggable.
+APKv2 signatures verified; Android Debug development certificate. Same certificate as0.1.
+Certificate SHA256:c9f4479513f2d083fc74dd10f4c1c1efb061b2032c6e480888323bb51c7e5554
+Adaptive/vector/monochrome mint launcher resources verified through compiled resource mapping.
+Native ABI entries checked exhaustively; no unsupported32bit stubs in these APKs.
+Every architecture includes libapp, libflutter and actual libbox. Native download compression enabled.
+Actual packaged Go metadata confirms Android/ARM64 or Android/amd64 and complete selected upstream feature tags.
+libbox built from sing-box1.14.4 c005f35300ce76427dc285481ec5695f5b179cd2; runtime checks exact native version.
+Bundled dual64AAR SHA256:5599706592fb75a83c43758f6f3bf36799e6cae96076a7e3f254a89aea869d33
+
+Implemented and compiled native protection:
+- AES256GCM restart profile via AndroidKeyStore; authenticated metadata, atomic noBackup ciphertext, global store mutex.
+- Explicit disconnect/revoke attempts durable opt-out, ciphertext deletion and key deletion independently; cleanup errors reported safely.
+- START_STICKY restores encrypted config/appselection after normal process death; Android always-on boot restoration after first unlock.
+- Explicit disconnect disables automatic restore. System lockdown remains controlled by Android settings.
+- Trusted ACTION_VPN_SETTINGS launcher; actual API29+ always-on/lockdown getter probe. API24–28 reports unknown flags.
+- Plaintext configuration snapshot path blocked; additional file-based crash-report output goes to /dev/null; legacy crash/OOM/power drafts removed; new OOM/power dumps disabled.
+- Non-exported VPN and protection-probe services, BIND_VPN_SERVICE, boot receiver, always-on metadata verified in final manifests.
+- Final source notices, GPL full text, upstream notice and VazirmatnOFL verified inside every APK.
+
+Native instrumentation:
+Four real device checks compiled and test APK packaged: encrypted roundtrip/tamper rejection, explicit key+file deletion, snapshot suppression/legacy cleanup, native core version.
+Runner: dev.raah.raah.RuntimeProtectionInstrumentation. Execute against a matching DEBUG target build via connectedDebugAndroidTest.
+Instrumentation was NOT executed here; no device/emulator available. Real TUN routing, per-app packets, reboot behavior and lockdown remain device-test requirements.
+
+Observed environment blockers:
+- No /dev/kvm. SDK emulator and API30x86_64 image installation failed: remote package manifests unavailable; dl.google.com metadata returnedHTTP503.
+- adb in this environment attempts read-only/home/agent/.android despite SDK home overrides; no guest/device attached.
+- Full4ABI core build blocked by uncached Cronet android_arm/android_386 modules returningHTTP503 from Go proxy and alternate source.
+- Built full-feature ARM64+x86_64 instead. No protocol tags silently removed. preBuild rejects requested ABIs absent from AAR.
+
+Go runtime BSD full text is embedded alongside final frozen third-party notice; exact asset bytes compared to source.
+
+Artifact hashes:
+raah-0.2.0-android-arm64-dev.apk: 36857989 bytes; ABI:arm64-v8a
+SHA256:68ade96482c9a0543b3571a47577c6240a9b3da23dd283d72d0bbbf10f78320c
+raah-0.2.0-android-x64-dev.apk: 38965982 bytes; ABI:x86_64
+SHA256:5edfd25a94f4545dd63bcb32c88a635bd11f7b726c55226a05b2cb5a0101b94c
+raah-0.2.0-android-64bit-dev.apk: 74459512 bytes; ABI:arm64-v8a,x86_64
+SHA256:71e9efca387a8def2f7bd063ede9a6a39fa51cebea1ba8378b77f4e0f186cf32
+raah-0.2.0-native-tests.apk: 50576 bytes; ABI:test-only; no native ABI entries
+SHA256:91b79909797eafc756a34dbb1f3ad8bd979d7573a7309fc4a176dbb297efe239

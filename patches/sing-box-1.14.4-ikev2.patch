@@ -1,0 +1,620 @@
+--- a/go.mod
++++ b/go.mod
+@@ -30,6 +30,7 @@
+ 	github.com/metacubex/utls v1.8.7
+ 	github.com/mholt/acmez/v3 v3.1.6
+ 	github.com/miekg/dns v1.1.72
++	github.com/n0madic/go-ipsec v0.0.0-20261003044543-96f638aa680f
+ 	github.com/openai/openai-go/v3 v3.26.0
+ 	github.com/oschwald/maxminddb-golang v1.13.1
+ 	github.com/pkg/sftp v1.13.10
+@@ -132,6 +133,7 @@
+ 	github.com/libp2p/go-netroute v0.2.1 // indirect
+ 	github.com/mdlayher/socket v0.6.0 // indirect
+ 	github.com/mitchellh/go-ps v1.0.0 // indirect
++	github.com/n0madic/go-tun2net v0.0.0-20260607101155-baecdf85b64d // indirect
+ 	github.com/philhofer/fwd v1.2.0 // indirect
+ 	github.com/pierrec/lz4/v4 v4.1.26 // indirect
+ 	github.com/pion/dtls/v3 v3.1.5 // indirect
+@@ -195,6 +197,12 @@
+ 	golang.zx2c4.com/wireguard/windows v0.5.3 // indirect
+ 	google.golang.org/genproto/googleapis/rpc v0.0.0-20251202230838-ff82c1b0f217 // indirect
+ 	gopkg.in/yaml.v3 v3.0.1 // indirect
++	layeh.com/radius v0.0.0-20231213012653-1006025d24f8 // indirect
+ 	lukechampine.com/blake3 v1.3.0 // indirect
+ 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
+ )
++
++replace (
++	github.com/n0madic/go-ipsec => ./third_party/ikev2/go-ipsec
++	github.com/n0madic/go-tun2net => ./third_party/ikev2/go-tun2net
++)
+--- a/go.sum
++++ b/go.sum
+@@ -597,6 +597,8 @@
+ honnef.co/go/tools v0.0.0-20190523083050-ea95bdfd59fc/go.mod h1:rf3lG4BRIbNafJWhAfAdb/ePZxsR/4RtNHQocxwk9r4=
+ howett.net/plist v1.0.1 h1:37GdZ8tP09Q35o9ych3ehygcsL+HqKSwzctveSlarvM=
+ howett.net/plist v1.0.1/go.mod h1:lqaXoTrLY4hg8tnEzNru53gicrbv7rrk+2xJA/7hw9g=
++layeh.com/radius v0.0.0-20231213012653-1006025d24f8 h1:orYXpi6BJZdvgytfHH4ybOe4wHnLbbS71Cmd8mWdZjs=
++layeh.com/radius v0.0.0-20231213012653-1006025d24f8/go.mod h1:QRf+8aRqXc019kHkpcs/CTgyWXFzf+bxlsyuo2nAl1o=
+ lukechampine.com/blake3 v1.3.0 h1:sJ3XhFINmHSrYCgl958hscfIa3bw8x4DqMP3u1YvoYE=
+ lukechampine.com/blake3 v1.3.0/go.mod h1:0OFRp7fBtAylGVCO40o87sbupkyIGgbpv1+M1k1LM6k=
+ software.sslmate.com/src/go-pkcs12 v0.4.0 h1:H2g08FrTvSFKUj+D309j1DPfk5APnIdAQAB8aEykJ5k=
+diff --git a/option/ikev2.go b/option/ikev2.go
+new file mode 100644
+index 0000000..8ee308f
+--- /dev/null
++++ b/option/ikev2.go
+@@ -0,0 +1,16 @@
++package option
++
++import "github.com/sagernet/sing/common/json/badoption"
++
++type IKEv2OutboundOptions struct {
++	DialerOptions
++	ServerOptions
++	Username    string                     `json:"username,omitempty"`
++	Password    string                     `json:"password,omitempty"`
++	PSK         string                     `json:"psk,omitempty"`
++	LocalID     string                     `json:"local_id,omitempty"`
++	RemoteID    string                     `json:"remote_id,omitempty"`
++	Certificate badoption.Listable[string] `json:"certificate,omitempty"`
++	MTU         uint32                     `json:"mtu,omitempty"`
++	DisableIPv6 bool                       `json:"disable_ipv6,omitempty"`
++}
+diff --git a/protocol/ikev2/config.go b/protocol/ikev2/config.go
+new file mode 100644
+index 0000000..8d86a3d
+--- /dev/null
++++ b/protocol/ikev2/config.go
+@@ -0,0 +1,93 @@
++package ikev2
++
++import (
++	"crypto/x509"
++	"net/netip"
++	"strings"
++
++	ipsec "github.com/n0madic/go-ipsec"
++	"github.com/sagernet/sing-box/option"
++	E "github.com/sagernet/sing/common/exceptions"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++func buildConfig(opts option.IKEv2OutboundOptions) (ipsec.Config, M.Socksaddr, error) {
++	if opts.Detour != "" {
++		return ipsec.Config{}, M.Socksaddr{}, E.New("IKEv2 requires a direct UDP socket for NAT traversal")
++	}
++	if opts.ServerPort == 0 {
++		opts.ServerPort = 500
++	}
++	server := opts.ServerOptions.Build().Unwrap()
++	if !server.IsValid() || server.IsDomain() && !M.IsDomainName(server.Fqdn) || server.IsIP() && server.Addr.IsUnspecified() {
++		return ipsec.Config{}, M.Socksaddr{}, E.New("invalid IKEv2 server")
++	}
++	if opts.MTU != 0 && (opts.MTU < ipsec.MinMTU || !opts.DisableIPv6 && opts.MTU < 1280) {
++		return ipsec.Config{}, M.Socksaddr{}, E.New("IKEv2 MTU must support the enabled IP families")
++	}
++	if opts.PSK == "" {
++		if opts.Username == "" || opts.Password == "" {
++			return ipsec.Config{}, M.Socksaddr{}, E.New("IKEv2 EAP requires username and password")
++		}
++	} else if opts.LocalID == "" || opts.Username != "" || opts.Password != "" || len(opts.Certificate) > 0 {
++		return ipsec.Config{}, M.Socksaddr{}, E.New("IKEv2 PSK requires local_id and cannot use EAP fields")
++	}
++	localID, err := parseIdentity(opts.LocalID)
++	if err != nil {
++		return ipsec.Config{}, M.Socksaddr{}, E.Cause(err, "local_id")
++	}
++	remoteName := opts.RemoteID
++	if remoteName == "" {
++		remoteName = strings.TrimSuffix(server.AddrString(), ".")
++	}
++	remoteID, err := parseIdentity(remoteName)
++	if err != nil {
++		return ipsec.Config{}, M.Socksaddr{}, E.Cause(err, "remote_id")
++	}
++	if opts.PSK == "" && remoteID.Kind == ipsec.IDKindKeyID {
++		return ipsec.Config{}, M.Socksaddr{}, E.New("IKEv2 EAP remote_id must match a server certificate identity")
++	}
++	var roots *x509.CertPool
++	if len(opts.Certificate) > 0 {
++		roots = x509.NewCertPool()
++		if !roots.AppendCertsFromPEM([]byte(strings.Join(opts.Certificate, "\n"))) {
++			return ipsec.Config{}, M.Socksaddr{}, E.New("invalid IKEv2 CA certificate PEM")
++		}
++	}
++	ipv6 := !opts.DisableIPv6
++	return ipsec.Config{
++		Server:      server.String(),
++		EAP:         ipsec.EAPMSCHAPv2{Username: opts.Username, Password: opts.Password},
++		PSK:         opts.PSK,
++		LocalID:     localID,
++		RemoteID:    remoteID,
++		RootCAs:     roots,
++		MTU:         opts.MTU,
++		RequestIPv6: &ipv6,
++	}, server, nil
++}
++
++func parseIdentity(value string) (ipsec.Identity, error) {
++	if value == "" {
++		return ipsec.Identity{}, nil
++	}
++	if key, ok := strings.CutPrefix(value, "keyid:"); ok && key != "" {
++		return ipsec.KeyID([]byte(key)), nil
++	}
++	if ip, err := netip.ParseAddr(value); err == nil {
++		if ip.Is4() || ip.Is4In6() {
++			return ipsec.IPv4(ip), nil
++		}
++		return ipsec.IPv6(ip), nil
++	}
++	if name, ok := strings.CutPrefix(value, "@"); ok && M.IsDomainName(name) {
++		return ipsec.FQDN(name), nil
++	}
++	if user, host, ok := strings.Cut(value, "@"); ok && user != "" && M.IsDomainName(host) {
++		return ipsec.Email(value), nil
++	}
++	if M.IsDomainName(value) {
++		return ipsec.FQDN(value), nil
++	}
++	return ipsec.Identity{}, E.New("expected IP, FQDN, email, or keyid")
++}
+diff --git a/protocol/ikev2/outbound.go b/protocol/ikev2/outbound.go
+new file mode 100644
+index 0000000..23eefcc
+--- /dev/null
++++ b/protocol/ikev2/outbound.go
+@@ -0,0 +1,271 @@
++package ikev2
++
++import (
++	"context"
++	"io"
++	"log/slog"
++	"net"
++	"net/netip"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	ipsec "github.com/n0madic/go-ipsec"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/common/dialer"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/bufio"
++	E "github.com/sagernet/sing/common/exceptions"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++)
++
++const Type = "ikev2"
++
++func RegisterOutbound(registry *outbound.Registry) {
++	outbound.Register[option.IKEv2OutboundOptions](registry, Type, NewOutbound)
++}
++
++var (
++	_ adapter.Lifecycle = (*Outbound)(nil)
++	_ io.Closer         = (*Outbound)(nil)
++)
++
++type Outbound struct {
++	outbound.Adapter
++	coreContext context.Context
++	logger      log.ContextLogger
++	config      ipsec.Config
++	server      M.Socksaddr
++	resolver    *option.DomainResolveOptions
++	dnsRouter   adapter.DNSRouter
++	nextGateway atomic.Uint64
++
++	access sync.Mutex
++	ctx    context.Context
++	cancel context.CancelFunc
++	active *sessionAttempt
++}
++
++type sessionAttempt struct {
++	done   chan struct{}
++	client *ipsec.Client
++	err    error
++}
++
++func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.IKEv2OutboundOptions) (adapter.Outbound, error) {
++	config, server, err := buildConfig(options)
++	if err != nil {
++		return nil, err
++	}
++	underlay, err := dialer.New(ctx, options.DialerOptions, false)
++	if err != nil {
++		return nil, err
++	}
++	o := &Outbound{
++		Adapter:     outbound.NewAdapterWithDialerOptions(Type, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
++		coreContext: ctx,
++		logger:      logger,
++		config:      config,
++		server:      server,
++		resolver:    options.DomainResolver,
++		dnsRouter:   service.FromContext[adapter.DNSRouter](ctx),
++	}
++	o.config.Transport = packetDialer{underlay}
++	o.config.GatewayResolver = o.resolveGateway
++	o.config.Logger = slog.New(slog.NewTextHandler(logWriter{logger}, &slog.HandlerOptions{Level: slog.LevelWarn}))
++	return o, nil
++}
++
++func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	if stage == adapter.StartStateInitialize {
++		o.access.Lock()
++		o.ctx, o.cancel = context.WithCancel(scope.Context())
++		o.access.Unlock()
++		scope.Add(o.Close)
++	}
++	return nil
++}
++
++func (o *Outbound) Close() error {
++	o.access.Lock()
++	if o.cancel != nil {
++		o.cancel()
++	}
++	attempt := o.active
++	o.access.Unlock()
++
++	if attempt == nil {
++		return nil
++	}
++	<-attempt.done
++	if attempt.client != nil {
++		return attempt.client.Close()
++	}
++	return nil
++}
++
++func (o *Outbound) client(ctx context.Context) (*ipsec.Client, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	o.access.Lock()
++	lifetime := o.ctx
++	if lifetime == nil || lifetime.Err() != nil {
++		o.access.Unlock()
++		return nil, net.ErrClosed
++	}
++	attempt := o.active
++	if attempt == nil {
++		attempt = &sessionAttempt{done: make(chan struct{})}
++		o.active = attempt
++		go o.connect(lifetime, attempt)
++	}
++	o.access.Unlock()
++
++	select {
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case <-lifetime.Done():
++		return nil, net.ErrClosed
++	case <-attempt.done:
++		return attempt.client, attempt.err
++	}
++}
++
++func (o *Outbound) connect(lifetime context.Context, attempt *sessionAttempt) {
++	// A single bounded negotiation serves all waiting connections. A caller
++	// with a short timeout can leave without canceling the other callers.
++	ctx, cancel := context.WithTimeout(lifetime, 20*time.Second)
++	defer cancel()
++	ctx, metadata := adapter.ExtendContext(ctx)
++	metadata.Outbound = o.Tag()
++	metadata.Destination = o.server
++	config := o.config
++	if config.RootCAs == nil && config.PSK == "" {
++		config.RootCAs = adapter.RootPoolFromContext(o.coreContext)
++	}
++	client, err := ipsec.Dial(ctx, config)
++
++	o.access.Lock()
++	defer o.access.Unlock()
++	attempt.client = client
++	attempt.err = err
++	if err != nil {
++		o.active = nil
++		o.logger.DebugContext(ctx, "IKEv2 negotiation failed: ", err)
++	}
++	close(attempt.done)
++}
++
++func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	ctx, metadata := adapter.ExtendContext(ctx)
++	metadata.Outbound = o.Tag()
++	metadata.Destination = destination
++	client, err := o.client(ctx)
++	if err != nil {
++		return nil, err
++	}
++	tunnel := tunnelDialer{client}
++	if destination.IsDomain() {
++		addresses, err := o.lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
++		if err != nil {
++			return nil, err
++		}
++		return N.DialSerial(ctx, tunnel, network, destination, addresses)
++	}
++	return tunnel.DialContext(ctx, network, destination)
++}
++
++func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	ctx, metadata := adapter.ExtendContext(ctx)
++	metadata.Outbound = o.Tag()
++	metadata.Destination = destination
++	client, err := o.client(ctx)
++	if err != nil {
++		return nil, err
++	}
++	tunnel := tunnelDialer{client}
++	if destination.IsDomain() {
++		addresses, err := o.lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
++		if err != nil {
++			return nil, err
++		}
++		conn, address, err := N.ListenSerial(ctx, tunnel, destination, addresses)
++		if err != nil {
++			return nil, err
++		}
++		return bufio.NewNATPacketConn(bufio.NewPacketConn(conn), M.SocksaddrFrom(address, destination.Port), destination), nil
++	}
++	return tunnel.ListenPacket(ctx, destination)
++}
++
++func (o *Outbound) lookup(ctx context.Context, host string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
++	if o.dnsRouter == nil {
++		return nil, E.New("IKEv2 DNS router unavailable")
++	}
++	addresses, err := o.dnsRouter.Lookup(ctx, host, options)
++	if err != nil {
++		return nil, err
++	}
++	if len(addresses) == 0 {
++		return nil, E.New("no IP addresses for ", host)
++	}
++	return addresses, nil
++}
++
++func (o *Outbound) resolveGateway(ctx context.Context, _, _ string) (*net.UDPAddr, error) {
++	if o.server.IsIP() {
++		return o.server.UDPAddr(), nil
++	}
++	if o.dnsRouter == nil {
++		return nil, E.New("IKEv2 DNS router unavailable")
++	}
++	queryOptions, err := dialer.NewDNSQueryOptions(o.coreContext, o.resolver, true)
++	if err != nil {
++		return nil, err
++	}
++	addresses, err := o.lookup(ctx, o.server.Fqdn, queryOptions)
++	if err != nil {
++		return nil, err
++	}
++	index := (o.nextGateway.Add(1) - 1) % uint64(len(addresses))
++	return M.SocksaddrFrom(addresses[index].Unmap(), o.server.Port).UDPAddr(), nil
++}
++
++type packetDialer struct {
++	N.Dialer
++}
++
++func (d packetDialer) DialPacket(ctx context.Context, _, address string) (net.PacketConn, error) {
++	return d.ListenPacket(ctx, M.ParseSocksaddr(address))
++}
++
++type tunnelDialer struct {
++	*ipsec.Client
++}
++
++func (d tunnelDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	return d.Client.DialContext(ctx, network, destination.String())
++}
++
++func (d tunnelDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	tunnel, err := d.Net()
++	if err != nil {
++		return nil, err
++	}
++	return tunnel.ListenUDP(ctx, destination.Addr.Unmap().Is6())
++}
++
++type logWriter struct {
++	logger log.ContextLogger
++}
++
++func (w logWriter) Write(message []byte) (int, error) {
++	w.logger.Warn(strings.TrimSuffix(string(message), "\n"))
++	return len(message), nil
++}
+diff --git a/protocol/ikev2/outbound_test.go b/protocol/ikev2/outbound_test.go
+new file mode 100644
+index 0000000..6afed8f
+--- /dev/null
++++ b/protocol/ikev2/outbound_test.go
+@@ -0,0 +1,164 @@
++package ikev2
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++func TestInvalidAuthentication(t *testing.T) {
++	for name, options := range map[string]option.IKEv2OutboundOptions{
++		"missing":                      {},
++		"missing password":             {Username: "client"},
++		"missing identity":             {PSK: "secret"},
++		"mixed":                        {Username: "client", Password: "password", PSK: "secret", LocalID: "client.test"},
++		"unverifiable remote identity": {Username: "client", Password: "password", RemoteID: "keyid:server"},
++		"malformed certificate":        {Username: "client", Password: "password", Certificate: []string{"invalid"}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			options.Server = "example.test"
++			if _, err := NewOutbound(context.Background(), nil, log.NewNOPFactory().Logger(), "broken", options); err == nil {
++				t.Fatal("accepted invalid options")
++			}
++		})
++	}
++}
++
++func TestClosingScopeInterruptsHandshake(t *testing.T) {
++	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = socket.Close() })
++
++	logger := log.NewNOPFactory().Logger()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	out, err := NewOutbound(ctx, nil, logger, "test", option.IKEv2OutboundOptions{
++		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(socket.LocalAddr().(*net.UDPAddr).Port)},
++		PSK:           "secret",
++		LocalID:       "client.test",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	scope := adapter.NewScope(ctx, logger)
++	t.Cleanup(func() { _ = scope.Close() })
++	if err := out.(adapter.Lifecycle).Start(adapter.StartStateInitialize, scope); err != nil {
++		t.Fatal(err)
++	}
++	result := make(chan error, 1)
++	go func() {
++		_, dialErr := out.DialContext(ctx, "tcp", M.ParseSocksaddr("192.0.2.2:443"))
++		result <- dialErr
++	}()
++	_ = socket.SetReadDeadline(time.Now().Add(3 * time.Second))
++	frame := make([]byte, 2048)
++	n, _, err := socket.ReadFromUDP(frame)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if n < 28 || frame[18] != 34 {
++		t.Fatal("the gateway didn't receive IKE_SA_INIT")
++	}
++	if err := scope.Close(); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-result:
++		if !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
++			t.Fatalf("dial error = %v", err)
++		}
++	case <-ctx.Done():
++		t.Fatal("closing the scope left a dial waiting")
++	}
++}
++
++func TestStrongSwan(t *testing.T) {
++	gateway := os.Getenv("RAAH_IKEV2_TEST_GATEWAY")
++	if gateway == "" {
++		t.Skip("set RAAH_IKEV2_TEST_GATEWAY to run the strongSwan interop test")
++	}
++	certificate, err := os.ReadFile(os.Getenv("RAAH_IKEV2_TEST_CA"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	destination := M.ParseSocksaddr(os.Getenv("RAAH_IKEV2_TEST_ECHO"))
++	for _, mode := range []string{"psk", "eap"} {
++		t.Run(mode, func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
++			defer cancel()
++			logger := log.NewNOPFactory().Logger()
++			options := option.IKEv2OutboundOptions{
++				ServerOptions: option.ServerOptions{Server: gateway},
++				RemoteID:      "vpn.example.com",
++				DisableIPv6:   true,
++			}
++			if mode == "psk" {
++				options.PSK = "raah-local-test-key"
++				options.LocalID = "psk-client.test"
++			} else {
++				options.Username = "eap-client.test"
++				options.Password = "raah-local-test-password"
++				options.Certificate = []string{string(certificate)}
++			}
++			out, err := NewOutbound(ctx, nil, logger, "fixture", options)
++			if err != nil {
++				t.Fatal(err)
++			}
++			scope := adapter.NewScope(ctx, logger)
++			t.Cleanup(func() {
++				if err := scope.Close(); err != nil {
++					t.Error(err)
++				}
++			})
++			if err := out.(adapter.Lifecycle).Start(adapter.StartStateInitialize, scope); err != nil {
++				t.Fatal(err)
++			}
++			tcp, err := out.DialContext(ctx, "tcp", destination)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer tcp.Close()
++			const payload = "an IKEv2 round trip"
++			deadline, _ := ctx.Deadline()
++			_ = tcp.SetDeadline(deadline)
++			if _, err := io.Copy(tcp, strings.NewReader(payload)); err != nil {
++				t.Fatal(err)
++			}
++			answer := make([]byte, len(payload))
++			if _, err := io.ReadFull(tcp, answer); err != nil {
++				t.Fatal(err)
++			}
++			if string(answer) != payload {
++				t.Fatalf("TCP answer = %q", answer)
++			}
++			udp, err := out.ListenPacket(ctx, destination)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer udp.Close()
++			_ = udp.SetDeadline(deadline)
++			if _, err := udp.WriteTo([]byte(payload), destination.UDPAddr()); err != nil {
++				t.Fatal(err)
++			}
++			n, from, err := udp.ReadFrom(answer)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if string(answer[:n]) != payload || from.String() != destination.String() {
++				t.Fatalf("UDP answer = %q from %v", answer[:n], from)
++			}
++		})
++	}
++}
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -27,2 +27,3 @@
+ 	"github.com/sagernet/sing-box/protocol/http"
++	"github.com/sagernet/sing-box/protocol/ikev2"
+ 	"github.com/sagernet/sing-box/protocol/mixed"
+@@ -81,2 +82,3 @@
+ 	registry := outbound.NewRegistry()
++	ikev2.RegisterOutbound(registry)
+ 

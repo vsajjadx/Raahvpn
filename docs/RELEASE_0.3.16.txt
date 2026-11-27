@@ -1,0 +1,19 @@
+Raah VPN 0.3.16
+
+Automatic failover is enabled in Settings under Network and tunnel. After
+confirming that a previously working tunnel has stopped passing HTTPS, Raah
+tests eligible backup servers and switches to the lowest successful Real Delay.
+The active subscription limits automatic replacements when the active profile
+belongs to a subscription. A recovered connection is kept. Disconnect cancels
+an in-progress search.
+
+On Android, profile replacement runs inside the active VPN service and keeps
+the previous TUN descriptor until the replacement interface is established.
+The monitor needs the running Raah app process and its attached controller.
+The Windows monitor keeps running when the window is hidden in the tray.
+
+Android and Windows share the compact connection screen and server picker.
+Both show the exit flag in the background and in the server row.
+
+Includes the QR import, live subscription updates, manual Fastest server
+selection, and bundled protocols introduced in 0.3.15.

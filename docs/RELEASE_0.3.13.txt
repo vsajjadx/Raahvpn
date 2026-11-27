@@ -1,0 +1,18 @@
+Raah VPN 0.3.13
+
+Android and Windows can save multiple subscriptions. Provider links with a
+#display-name can be pasted in the subscription dialog. Supported profiles in a
+mixed feed are imported even when another entry is invalid or unsupported.
+Refresh selected subscription on the home screen updates that feed's profiles
+and quota when the provider supplies usage. The running VPN profile is retained
+until disconnect. Saved profiles are updated for the next connection.
+
+The connected screen uses local PNG flag artwork with original proportions.
+The app asks for an exit country through the authenticated, active VPN engine
+using an HTTPS Cloudflare trace request after a successful Real Delay check.
+Only the country code is returned to the app. A missing lookup leaves the flag
+background blank. Profile name or hostname hints remain identified as hints.
+
+On Windows, X and Alt+F4 hide the window without stopping the VPN. Use the
+notification-area icon to reopen Raah or choose Exit. If the notification-area
+icon cannot be registered, the window minimizes to the taskbar instead.

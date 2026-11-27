@@ -1,0 +1,19 @@
+Raah VPN 0.3.11 - VLESS Reality compatibility
+
+Current Xray Reality servers require an X25519MLKEM768 TLS key share before
+an optional X25519 share. The pinned sing-box Reality client stripped the
+hybrid share added by its fingerprint, and those servers rejected the
+handshake. The patched Android and Windows cores preserve the fingerprint's
+key shares and use the matching X25519 key for Reality authentication. The
+patch preserves private-key proof, short-ID validation and TLS verification.
+The same installed profiles and names, including quota-labelled server links,
+can be used with the new core.
+
+Both apps use coded Real Delay errors which omit credentials and raw logs.
+An HTTPS destination failure can be retried against a second HTTPS destination
+through the same outbound. There is no direct fallback. Certificate failures
+remain visible. Windows also serializes VPN state notifications and prevents
+a late readiness reply from marking an exited engine connected.
+
+See docs/verification/REALITY_E2E.txt for the local Xray interoperability test.
+Physical Windows and Android connection verification requires those devices.

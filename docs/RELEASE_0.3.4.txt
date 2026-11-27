@@ -1,0 +1,14 @@
+Raah VPN 0.3.4 - Subscription import fix
+
+Paste a provider HTTPS subscription URL in Import. The app fetches and
+imports its profiles and saves the subscription for future refreshes.
+A URL fragment is used as its display name and is removed before fetching.
+Authenticated HTTPS proxy links remain manual profiles.
+VLESS headerType=none is accepted; unsupported header obfuscation is rejected.
+A failed subscription download never creates a proxy from the subscription URL.
+
+Verification: 88 permanent Flutter tests plus a temporary private-provider test
+passed; analyzer clean. The supplied provider returned four base64-encoded
+VLESS Reality profiles, all passing the pinned sing-box 1.14.4 config check.
+No private subscription or credentials are bundled in this release.
+Actual VPN connectivity on Android and Windows was not tested on a device.

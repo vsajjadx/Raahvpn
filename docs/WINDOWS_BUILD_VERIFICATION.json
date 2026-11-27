@@ -1,0 +1,62 @@
+{
+  "date": "2026-11-15",
+  "buildHost": "Linux",
+  "applicationVersion": "0.2.0+2",
+  "host": {
+    "file": "raah.exe",
+    "bytes": 50707456,
+    "sha256": "dea5f5f39acd47b0cd102d4487b37ca15d50753f772092af24cb7e0dacef3cfd",
+    "machine": "AMD64",
+    "peFormat": "PE32+",
+    "subsystem": 2,
+    "authenticodeSignaturePresent": false,
+    "requireAdministrator": true,
+    "resources": [
+      {
+        "ids": [
+          3,
+          1,
+          1033
+        ],
+        "bytes": 7100
+      },
+      {
+        "ids": [
+          14,
+          1,
+          1033
+        ],
+        "bytes": 20
+      },
+      {
+        "ids": [
+          24,
+          1,
+          1033
+        ],
+        "bytes": 1081
+      }
+    ]
+  },
+  "helper": {
+    "file": "raah-runtime.exe",
+    "bytes": 6709248,
+    "sha256": "8440835daf8a3562e241c76d1f46e42590d16df67e43af08389a5a1d7e41d673",
+    "machine": "AMD64",
+    "peFormat": "PE32+",
+    "subsystem": 2,
+    "authenticodeSignaturePresent": false
+  },
+  "embeddedFlutter": {
+    "indexSha256": "9e69a76a82ca646af52377cbc23f352e2eaa6a0815a244f27b5704d9f0d8e9a1",
+    "mainDartJsSha256": "19617eeb3b1b23e9d0ed8dd8fb0ac803208f88d429575b64db970fe2855ef1f0",
+    "htmlDirectionAttributeAbsent": true,
+    "nativeFlagInjectedOnlyWhenServing": true
+  },
+  "actualWindowsExecution": false,
+  "actualVpnActivated": false,
+  "actualWfpActivated": false,
+  "runtimeDependency": "Microsoft Edge WebView2 Evergreen",
+  "recovery": "raah.exe --network-unlock -> raah-runtime.exe protection off",
+  "notes": "PE structure, resources and exact embedded UI bytes verified; no Windows native API execution in this environment."
+}

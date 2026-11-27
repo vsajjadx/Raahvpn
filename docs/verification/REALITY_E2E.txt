@@ -1,0 +1,62 @@
+Local VLESS Reality end-to-end regression
+
+Run from the repository root:
+  RAAH_SING_BOX_CHECK=/absolute/path/to/sing-box \
+  RAAH_DART=/absolute/path/to/dart \
+  python3 scripts/test_reality_e2e.py
+
+Requirements: pinned sing-box 1.14.4 with Reality/uTLS, Dart SDK, Python 3,
+OpenSSL CLI and the project package configuration (run flutter pub get first).
+No external server is required.
+
+The script generates an ephemeral certificate, Reality key pair and test UUID,
+then starts a local TLS 1.3 camouflage/HTTPS endpoint and VLESS Reality server.
+It invokes the actual ProfileImporter and ConfigBuilder for Windows and Android,
+with TCP, headerType=none, chrome fingerprint, short ID and optional Vision flow.
+Only the TUN inbound is removed and a temporary authenticated control API added.
+
+Each generated configuration must complete HTTPS through the VLESS outbound.
+The same test with a wrong UUID must return HTTP 503, proving there is no
+success via direct fallback. The fixture certificate is trusted solely in the
+child core process via SSL_CERT_FILE. Production TLS settings are untouched.
+All listeners bind loopback; no routes, adapters or real accounts are changed.
+Temporary keys/configurations and child processes are cleaned up on exit.
+
+Observed on Linux using the pinned native core:
+  Windows no flow: HTTPS succeeded; wrong UUID rejected.
+  Android no flow: HTTPS succeeded; wrong UUID rejected.
+  Windows xtls-rprx-vision: HTTPS succeeded; wrong UUID rejected.
+  Android xtls-rprx-vision: HTTPS succeeded; wrong UUID rejected.
+
+Limits: these are Windows/Android-generated configurations executed by Linux
+sing-box. This does not test the Android libbox certificate store or platform
+interface, Windows APIs, TUN routing, a physical phone or a user's subscription.
+
+Xray interoperability regression (optional, recommended for Reality changes):
+  RAAH_XRAY=/absolute/path/to/verified/official/xray \
+  RAAH_SING_BOX_CHECK=/absolute/path/to/sing-box \
+  RAAH_DART=/absolute/path/to/dart \
+  python3 scripts/test_reality_e2e.py
+
+The optional backend uses Xray as the Reality server and first checks the same
+fixture using Xray's native client. This prevents a broken camouflage fixture
+from being misreported as a sing-box interoperability bug. The local server
+explicitly allows only the loopback HTTPS fixture destination in finalRules;
+no production server policy is changed. Xray 26.11.9 was used for validation.
+An official binary should be checked against its published release SHA-256.
+
+Controlled interoperability regression results (Xray 26.11.9):
+  Unpatched sing-box 1.14.4: native Xray control succeeded, then the generated
+  sing-box client failed with HTTP 503. See interop-durable-red.log.
+  Patched core: native controls, both platforms, both flow modes and all four
+  wrong-UUID rejection cases passed. See interop-durable-green.log.
+
+Additional Linux namespace TUN validation:
+  A separate isolated client/server network namespace fixture connected a real
+  generated TUN through Xray Reality Vision. HTTPS and intercepted UDP DNS
+  forwarded to HTTPS DNS both succeeded for Android- and Windows-generated
+  configurations. The destination server observed the proxy-side address,
+  compared with a different source address for the direct baseline. The old
+  core failed at Reality verification after creating the TUN; the patched core
+  passed. See tun-xray-red2.log and tun-xray-green.log. This is real Linux TUN
+  validation, not proof of Android VpnService or Windows adapter behavior.

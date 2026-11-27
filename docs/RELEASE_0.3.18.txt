@@ -1,0 +1,5 @@
+Raah VPN 0.3.18 for Windows
+
+The QR shortcut and the import form both use the native Windows image picker.
+The selected image is decoded locally and its contents can be reviewed before
+adding a profile or subscription.

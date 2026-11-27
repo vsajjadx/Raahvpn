@@ -1,0 +1,299 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../core/models.dart';
+import '../core/runtime_types.dart';
+import 'server_location.dart';
+
+const windowsCanvas = Color(0xff10161f);
+
+class WindowsConnection extends StatelessWidget {
+  const WindowsConnection({
+    super.key,
+    required this.status,
+    required this.elapsed,
+    required this.profile,
+    required this.onPower,
+    required this.onChoose,
+    this.latency,
+    this.fastestAction,
+    this.internetVerified,
+    this.diagnostic,
+    this.exitCountryCode,
+  });
+
+  final Widget? latency;
+  final Widget? fastestAction;
+  final bool? internetVerified;
+  final String? diagnostic;
+  final String? exitCountryCode;
+  final VpnStatus status;
+  final String elapsed;
+  final VpnProfile? profile;
+  final VoidCallback? onPower;
+  final VoidCallback? onChoose;
+
+  @override
+  Widget build(BuildContext context) {
+    final connected = status.isConnected;
+    final location = connected && profile != null
+        ? resolveServerLocation(profile!, exitCountryCode: exitCountryCode)
+        : null;
+    final accent = switch (status.state) {
+      'connected' => const Color(0xff78efc8),
+      'connecting' || 'disconnecting' => const Color(0xff9cccff),
+      'error' => const Color(0xffffa69c),
+      _ => const Color(0xffa4b6c8),
+    };
+    final stateLabel = switch (status.state) {
+      'connected' => internetVerified == false ? 'Tunnel active' : 'Connected',
+      'connecting' => 'Connecting…',
+      'disconnecting' => 'Disconnecting…',
+      'error' => 'Connection failed',
+      _ => 'Disconnected',
+    };
+    final powerLabel = switch (status.state) {
+      'connected' => 'Disconnect',
+      'connecting' => 'Cancel connection',
+      'disconnecting' => 'Disconnecting',
+      _ => profile == null ? 'Add profile' : 'Connect',
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        AnimatedContainer(
+          duration: const Duration(milliseconds: 220),
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: accent.withValues(alpha: .24)),
+            gradient: LinearGradient(
+              begin: Alignment.bottomLeft,
+              end: Alignment.topRight,
+              colors: [
+                const Color(0xff171f2a),
+                connected ? const Color(0xff17433e) : const Color(0xff23364d),
+              ],
+            ),
+          ),
+          child: CountryFlagBackdrop(
+            location: location,
+            child: CustomPaint(
+              painter: _SignalContours(accent),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 118),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 14,
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(
+                              connected
+                                  ? Icons.verified_user_outlined
+                                  : Icons.shield_outlined,
+                              color: accent,
+                              size: 19,
+                            ),
+                            const SizedBox(height: 5),
+                            Text(
+                              stateLabel,
+                              style: const TextStyle(
+                                color: Color(0xfff1f5fb),
+                                fontSize: 24,
+                                fontWeight: FontWeight.w700,
+                                height: 1.18,
+                              ),
+                            ),
+                            if (connected)
+                              Wrap(
+                                spacing: 6,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  if (status.startedAt != null)
+                                    Text(
+                                      elapsed,
+                                      style: TextStyle(
+                                        color: accent,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ?latency,
+                                ],
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      SizedBox.square(
+                        dimension: 62,
+                        child: IconButton(
+                          tooltip: powerLabel,
+                          style: IconButton.styleFrom(
+                            backgroundColor: connected
+                                ? const Color(0xff8ff6d2)
+                                : const Color(0xfff18b93),
+                            foregroundColor: const Color(0xff122735),
+                            disabledBackgroundColor: const Color(0xff2c3d50),
+                            disabledForegroundColor: const Color(0xffaec2d9),
+                          ),
+                          onPressed: onPower,
+                          icon: status.isBusy
+                              ? SizedBox.square(
+                                  dimension: 22,
+                                  child: CircularProgressIndicator(
+                                    color: onPower == null
+                                        ? accent
+                                        : const Color(0xff122735),
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.power_settings_new_rounded,
+                                  size: 32,
+                                ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (fastestAction case final action?) ...[
+          const SizedBox(height: 8),
+          action,
+        ],
+        if (diagnostic case final message?)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
+            child: Text(
+              message,
+              style: const TextStyle(
+                color: Color(0xffffa69c),
+                fontSize: 11,
+                height: 1.28,
+              ),
+            ),
+          ),
+        const SizedBox(height: 10),
+        Tooltip(
+          message: profile == null ? 'Import a profile' : 'Choose server',
+          child: Material(
+            color: const Color(0xff18222e),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: const BorderSide(color: Color(0xff2b3949)),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: onChoose,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 13,
+                  vertical: 8,
+                ),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 33),
+                  child: Row(
+                    children: [
+                      if (location != null)
+                        IconTheme(
+                          data: IconThemeData(color: accent),
+                          child: ServerFlag(location: location, size: 28),
+                        )
+                      else
+                        Icon(
+                          profile == null
+                              ? Icons.add_rounded
+                              : Icons.public_rounded,
+                          color: accent,
+                          size: 24,
+                        ),
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              profile?.name ?? 'Add profile',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Color(0xffe6edf6),
+                                fontSize: 14,
+                                height: 1.1,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            if (profile case final activeProfile?)
+                              Text(
+                                activeProfile.protocol.toUpperCase(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xffa4b6c8),
+                                  fontSize: 10,
+                                  height: 1.4,
+                                  letterSpacing: .7,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (onChoose != null)
+                        const Icon(
+                          Icons.expand_more_rounded,
+                          color: Color(0xffa4b6c8),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SignalContours extends CustomPainter {
+  const _SignalContours(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final stroke = Paint()
+      ..color = color.withValues(alpha: .15)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    for (var offset = 0.0; offset <= 60; offset += 12) {
+      final right = size.width + offset;
+      canvas.drawPath(
+        Path()
+          ..moveTo(right - 154, size.height)
+          ..cubicTo(
+            right - 110,
+            size.height - 3,
+            right - 112,
+            50,
+            right - 71,
+            26,
+          )
+          ..quadraticBezierTo(right - 43, 10, right - 40, -10),
+        stroke,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_SignalContours oldDelegate) => oldDelegate.color != color;
+}

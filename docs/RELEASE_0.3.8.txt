@@ -1,0 +1,31 @@
+Raah VPN 0.3.8 - Real Delay and connection health
+
+Server rows and the compact server picker have a Real Delay button; Test all
+uses two concurrent workers. Both Android and Windows test an authenticated
+HTTPS HEAD response through the selected configuration in an isolated core.
+The live VPN is not switched. No TCP-only success is presented as Real Delay.
+
+When connected, an HTTPS probe uses the active core outbound. It runs on
+connection, on manual request and every 30 seconds while the UI is foreground.
+The UI shows Tunnel active until a probe succeeds, then Connected. Failed,
+unavailable and testing states have no invented timing. Old-generation replies
+are discarded after disconnect/reconnect or profile replacement.
+
+The pinned engine treats any TLS-validated HTTPS response status as a completed
+URLTest, including non-2xx responses. Thus this proves reachability through the
+selected outbound, not access to every site or correct per-app Android TUN
+routing. A concrete Android socket-protection defect was also found and fixed:
+auto_detect_interface was only enabled for Windows. The pinned core gates
+installation of the Android protect(fd) callback on that option, so Android
+outbound TCP/UDP could re-enter its own VPN. The option is now enabled for
+both platforms. The real-device connection still needs verification. This
+release also replaces misleading English placeholders in touched native paths.
+
+Endpoint protocols requiring adapters (e.g. WireGuard/OpenVPN) must be connected
+for Real Delay; isolated tests report N/A with explanation. The probe does not
+launch endpoint adapters or alter routes. Active direct/group-direct targets
+are not presented as VPN verification. Optional Android diagnostics never block
+otherwise valid VPN startup. Profiles and application traffic settings are kept.
+
+Android app/instrumentation compilation and native Windows cross-compilation
+are available; physical Android/Windows network tests have not run here.

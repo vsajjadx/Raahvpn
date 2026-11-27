@@ -1,0 +1,304 @@
+diff --git a/common/raahnetstack/device.go b/common/raahnetstack/device.go
+new file mode 100644
+index 0000000..d0c8f4d
+--- /dev/null
++++ b/common/raahnetstack/device.go
+@@ -0,0 +1,214 @@
++//go:build with_gvisor
++
++package raahnetstack
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"sync"
++
++	"github.com/sagernet/gvisor/pkg/buffer"
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
++	"github.com/sagernet/gvisor/pkg/tcpip/header"
++	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
++	"github.com/sagernet/gvisor/pkg/tcpip/stack"
++	tun "github.com/sagernet/sing-tun"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++var _ N.Dialer = (*Device)(nil)
++
++// Device dials IP connections in a userspace stack and exchanges complete IP packets.
++type Device struct {
++	endpoint *channel.Endpoint
++	stack    *stack.Stack
++
++	mu        sync.Mutex
++	addresses []netip.Prefix
++	closed    bool
++}
++
++func New(mtu uint32, addresses []netip.Prefix) (*Device, error) {
++	endpoint := channel.New(256, mtu, "")
++	ipStack, err := tun.NewGVisorStackWithOptions(endpoint, stack.NICOptions{}, false)
++	if err != nil {
++		endpoint.Close()
++		return nil, err
++	}
++	device := &Device{endpoint: endpoint, stack: ipStack}
++	if err := device.UpdateAddresses(addresses); err != nil {
++		_ = device.Close()
++		return nil, err
++	}
++	return device, nil
++}
++
++func (d *Device) UpdateAddresses(addresses []netip.Prefix) error {
++	next := make(map[netip.Addr]netip.Prefix, len(addresses))
++	for _, prefix := range addresses {
++		address := prefix.Addr()
++		if !prefix.IsValid() || address.Is4In6() || address.IsUnspecified() || address.IsMulticast() {
++			return fmt.Errorf("invalid tunnel address %s", prefix)
++		}
++		if _, exists := next[address]; exists {
++			return fmt.Errorf("duplicate tunnel address %s", address)
++		}
++		next[address] = prefix
++	}
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.closed {
++		return net.ErrClosed
++	}
++	for _, prefix := range d.addresses {
++		if next[prefix.Addr()] == prefix {
++			delete(next, prefix.Addr())
++			continue
++		}
++		if err := d.stack.RemoveAddress(tun.DefaultNIC, tun.AddressFromAddr(prefix.Addr())); err != nil {
++			return gonet.TranslateNetstackError(err)
++		}
++	}
++	for _, prefix := range next {
++		address := tcpip.ProtocolAddress{
++			Protocol: networkProtocol(prefix.Addr()),
++			AddressWithPrefix: tcpip.AddressWithPrefix{
++				Address:   tun.AddressFromAddr(prefix.Addr()),
++				PrefixLen: prefix.Bits(),
++			},
++		}
++		if err := d.stack.AddProtocolAddress(tun.DefaultNIC, address, stack.AddressProperties{}); err != nil {
++			return gonet.TranslateNetstackError(err)
++		}
++	}
++	d.addresses = append(d.addresses[:0], addresses...)
++	return nil
++}
++
++func (d *Device) SetMTU(mtu uint32) {
++	d.endpoint.SetMTU(mtu)
++}
++
++func (d *Device) ReadIP(ctx context.Context) ([]byte, error) {
++	packet := d.endpoint.ReadContext(ctx)
++	if packet == nil {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		return nil, net.ErrClosed
++	}
++	defer packet.DecRef()
++	payload := make([]byte, 0, packet.Size())
++	for _, part := range packet.AsSlices() {
++		payload = append(payload, part...)
++	}
++	return payload, nil
++}
++
++func (d *Device) WriteIP(payload []byte) error {
++	var protocol tcpip.NetworkProtocolNumber
++	switch header.IPVersion(payload) {
++	case 4:
++		if len(payload) < header.IPv4MinimumSize {
++			return errors.New("short IPv4 packet")
++		}
++		protocol = header.IPv4ProtocolNumber
++	case 6:
++		if len(payload) < header.IPv6MinimumSize {
++			return errors.New("short IPv6 packet")
++		}
++		protocol = header.IPv6ProtocolNumber
++	default:
++		return errors.New("invalid IP packet")
++	}
++	packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(payload)})
++	defer packet.DecRef()
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.closed {
++		return net.ErrClosed
++	}
++	d.endpoint.InjectInbound(protocol, packet)
++	return nil
++}
++
++func (d *Device) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	bind, address, protocol, err := d.resolve(destination)
++	if err != nil {
++		return nil, err
++	}
++	switch N.NetworkName(network) {
++	case N.NetworkTCP:
++		return gonet.DialTCPWithBind(ctx, d.stack, bind, address, protocol)
++	case N.NetworkUDP:
++		return gonet.DialUDP(d.stack, &bind, &address, protocol)
++	default:
++		return nil, N.ErrUnknownNetwork
++	}
++}
++
++func (d *Device) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	bind, _, protocol, err := d.resolve(destination)
++	if err != nil {
++		return nil, err
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	return gonet.DialUDP(d.stack, &bind, nil, protocol)
++}
++
++func (d *Device) resolve(destination M.Socksaddr) (bind tcpip.FullAddress, address tcpip.FullAddress, protocol tcpip.NetworkProtocolNumber, err error) {
++	if !destination.IsIP() {
++		err = errors.New("tunnel destination requires an IP address")
++		return
++	}
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.closed {
++		err = net.ErrClosed
++		return
++	}
++	for _, prefix := range d.addresses {
++		if destination.Addr.Is4() == prefix.Addr().Is4() {
++			bind = tcpip.FullAddress{NIC: tun.DefaultNIC, Addr: tun.AddressFromAddr(prefix.Addr())}
++			address = tcpip.FullAddress{NIC: tun.DefaultNIC, Addr: tun.AddressFromAddr(destination.Addr), Port: destination.Port}
++			protocol = networkProtocol(destination.Addr)
++			return
++		}
++	}
++	err = fmt.Errorf("tunnel has no IPv%d address", header.IPv6Version)
++	if destination.IsIPv4() {
++		err = fmt.Errorf("tunnel has no IPv%d address", header.IPv4Version)
++	}
++	return
++}
++
++func (d *Device) Close() error {
++	d.mu.Lock()
++	if d.closed {
++		d.mu.Unlock()
++		return nil
++	}
++	d.closed = true
++	d.mu.Unlock()
++	d.endpoint.Close()
++	d.stack.Close()
++	for _, endpoint := range d.stack.CleanupEndpoints() {
++		endpoint.Abort()
++	}
++	d.stack.Wait()
++	return nil
++}
++
++func networkProtocol(address netip.Addr) tcpip.NetworkProtocolNumber {
++	if address.Is4() {
++		return header.IPv4ProtocolNumber
++	}
++	return header.IPv6ProtocolNumber
++}
+diff --git a/common/raahnetstack/device_test.go b/common/raahnetstack/device_test.go
+new file mode 100644
+index 0000000..0a927ba
+--- /dev/null
++++ b/common/raahnetstack/device_test.go
+@@ -0,0 +1,78 @@
++//go:build with_gvisor
++
++package raahnetstack
++
++import (
++	"context"
++	"io"
++	"net/netip"
++	"testing"
++	"time"
++
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++func TestDeviceUDPRoundTrip(t *testing.T) {
++	for _, pair := range [][2]string{{"10.40.0.1/32", "10.40.0.2/32"}, {"fd40::1/128", "fd40::2/128"}} {
++		t.Run(pair[0], func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++			addresses := [2]netip.Prefix{netip.MustParsePrefix(pair[0]), netip.MustParsePrefix(pair[1])}
++			client, err := New(1280, []netip.Prefix{addresses[0]})
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer client.Close()
++			server, err := New(1280, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer server.Close()
++			if err := server.UpdateAddresses([]netip.Prefix{addresses[1]}); err != nil {
++				t.Fatal(err)
++			}
++			for _, pair := range [][2]*Device{{client, server}, {server, client}} {
++				go func() {
++					for {
++						packet, err := pair[0].ReadIP(ctx)
++						if err != nil || pair[1].WriteIP(packet) != nil {
++							return
++						}
++					}
++				}()
++			}
++			serverPacket, err := server.ListenPacket(ctx, M.SocksaddrFrom(addresses[0].Addr(), 0))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer serverPacket.Close()
++			if err := serverPacket.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
++				t.Fatal(err)
++			}
++			go func() {
++				b := make([]byte, 32)
++				n, peer, err := serverPacket.ReadFrom(b)
++				if err == nil {
++					_, _ = serverPacket.WriteTo(b[:n], peer)
++				}
++			}()
++			dst := M.SocksaddrFrom(addresses[1].Addr(), M.SocksaddrFromNet(serverPacket.LocalAddr()).Port)
++			stream, err := client.DialContext(ctx, "udp", dst)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer stream.Close()
++			if err := stream.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
++				t.Fatal(err)
++			}
++			const payload = "gVisor IP echo"
++			if _, err := stream.Write([]byte(payload)); err != nil {
++				t.Fatal(err)
++			}
++			b := make([]byte, len(payload))
++			if _, err := io.ReadFull(stream, b); err != nil || string(b) != payload {
++				t.Fatalf("echo %q: %v", b, err)
++			}
++		})
++	}
++}

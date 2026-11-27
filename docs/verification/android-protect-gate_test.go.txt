@@ -1,0 +1,34 @@
+package dialer
+
+import (
+ "context"
+ "net"
+ "syscall"
+ "testing"
+ "github.com/sagernet/sing-box/adapter"
+ "github.com/sagernet/sing-box/option"
+ "github.com/sagernet/sing/common/control"
+ "github.com/sagernet/sing/service"
+)
+type raahNetwork struct { adapter.NetworkManager; enabled bool; protected int }
+func (m *raahNetwork) AutoDetectInterface() bool { return m.enabled }
+func (m *raahNetwork) DefaultOptions() adapter.NetworkOptions { return adapter.NetworkOptions{} }
+func (m *raahNetwork) InterfaceFinder() control.InterfaceFinder { return control.NewDefaultInterfaceFinder() }
+func (m *raahNetwork) AutoRedirectOutputMarkFunc() control.Func { return nil }
+func (m *raahNetwork) ProtectFunc() control.Func { return func(string,string,syscall.RawConn) error { m.protected++; return nil } }
+type raahPlatform struct { adapter.PlatformInterface }
+func (raahPlatform) UsePlatformNetworkInterfaces() bool { return true }
+func (raahPlatform) UsePlatformAutoDetectInterfaceControl() bool { return true }
+func TestRaahAutoDetectEnablesProtection(t *testing.T) {
+ listener, err := net.Listen("tcp4", "127.0.0.1:0"); if err != nil { t.Fatal(err) }; defer listener.Close()
+ for _, enabled := range []bool{false,true} {
+  manager := &raahNetwork{enabled:enabled}
+  ctx := service.ContextWith[adapter.NetworkManager](context.Background(),manager)
+  ctx = service.ContextWith[adapter.PlatformInterface](ctx,raahPlatform{})
+  d, err := NewDefault(ctx,option.DialerOptions{}); if err != nil { t.Fatal(err) }
+  // Use the assembled native TCP dialer, bypassing only interface selection.
+  conn, err := d.dialer4.DialContext(ctx,"tcp4",listener.Addr().String(),nil); if err != nil { t.Fatal(err) }; conn.Close()
+  expected := 0; if enabled { expected=1 }; if manager.protected != expected { t.Fatalf("auto_detect=%v protect calls=%d want=%d",enabled,manager.protected,expected) }
+  t.Logf("auto_detect_interface=%v, platform protection calls=%d",enabled,manager.protected)
+ }
+}

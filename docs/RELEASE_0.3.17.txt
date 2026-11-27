@@ -1,0 +1,8 @@
+Raah VPN 0.3.17
+
+The connection toolbar has QR and add shortcuts. On Android, QR opens the
+camera or an image from the gallery. On Windows, it opens the QR image picker.
+The decoded configuration can be reviewed before saving.
+
+The add button opens the import form for a connection link, configuration
+file, or subscription URL. A profile can be added while a tunnel is active.

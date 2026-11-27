@@ -1,0 +1,26 @@
+{
+  "date": "2026-11-15",
+  "browser": "Chromium headless",
+  "target": "Flutter web UI preview only",
+  "viewports": [
+    {
+      "width": 1440,
+      "height": 1040
+    },
+    {
+      "width": 390,
+      "height": 844
+    }
+  ],
+  "pages": [
+    "connection dashboard",
+    "app routing"
+  ],
+  "javascriptErrors": [],
+  "failedRequests": [],
+  "localCanvasKit": true,
+  "localDefaultFont": true,
+  "vpnActivated": false,
+  "appVersion": "0.2.0",
+  "htmlDirection": "Flutter locale direction only"
+}
