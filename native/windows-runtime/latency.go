@@ -125,7 +125,7 @@ func safeLatencyCode(code string) bool {
 		return false
 	}
 	switch parts[2] {
-	case "DNS", "CERTIFICATE", "REFUSED", "NETWORK", "RESET", "PERMISSION", "TIMEOUT", "CLOSED", "REALITY", "TLS", "ERROR":
+	case "DNS", "CERTIFICATE", "REFUSED", "NETWORK", "RESET", "PERMISSION", "TIMEOUT", "CLOSED", "REALITY", "TLS", "PIN", "HEADER", "ERROR":
 		return true
 	}
 	return false
@@ -137,12 +137,16 @@ func latencyFailure(code string) LatencyResult {
 	}
 	detail := "The real delay check failed."
 	switch {
+	case code == "RD-OUTBOUND-PIN":
+		detail = "The VPN server certificate does not match the subscription pin. Refresh the subscription and retry."
+	case code == "RD-OUTBOUND-HEADER":
+		detail = "The VPN server TCP header exchange did not complete."
 	case strings.HasSuffix(code, "-CERTIFICATE"):
 		detail = "HTTPS certificate verification failed. Check device time and certificate trust."
 	case strings.HasSuffix(code, "-REALITY"):
 		detail = "Reality verification failed. Check the server name, public key and short ID."
 	case strings.HasSuffix(code, "-DNS"):
-		detail = "DNS resolution failed through the selected server."
+		detail = "DNS resolution failed during the VPN connection."
 	case strings.HasSuffix(code, "-REFUSED"):
 		detail = "The selected server refused the connection."
 	case strings.HasSuffix(code, "-TIMEOUT"):

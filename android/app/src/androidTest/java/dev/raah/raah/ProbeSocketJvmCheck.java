@@ -104,7 +104,7 @@ public final class ProbeSocketJvmCheck {
                 for(String request:requests) if(!request.startsWith("GET /proxies/same-outbound/")) throw new AssertionError("Outbound changed");
             } finally {server.close();peer.join(2500);}
         }
-        for(String code:new String[]{"RD-OUTBOUND-REFUSED","RD-HTTPS-CERTIFICATE","RD-TEST-TIMEOUT"}) {
+        for(String code:new String[]{"RD-OUTBOUND-REFUSED","RD-HTTPS-CERTIFICATE","RD-OUTBOUND-PIN","RD-OUTBOUND-HEADER","RD-TEST-TIMEOUT"}) {
             java.util.concurrent.atomic.AtomicInteger attempts=new java.util.concurrent.atomic.AtomicInteger();
             try {
                 ProbeTargets.INSTANCE.measure(url -> {attempts.incrementAndGet();throw ProbeErrors.INSTANCE.coreCode(code);});

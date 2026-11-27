@@ -45,6 +45,8 @@ internal object ProbeErrors {
         val detail = when (parts[2]) {
             "DNS" -> "$scope could not resolve a hostname."
             "CERTIFICATE" -> "$scope failed certificate verification."
+            "PIN" -> "The VPN server certificate does not match the subscription pin. Refresh the subscription and retry."
+            "HEADER" -> "The VPN server TCP header exchange did not complete."
             "REFUSED" -> "$scope was refused."
             "NETWORK" -> "$scope could not reach the network."
             "RESET" -> "$scope was reset by the peer."

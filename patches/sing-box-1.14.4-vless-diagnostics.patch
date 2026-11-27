@@ -1,0 +1,93 @@
+diff --git a/common/dialer/resolve.go b/common/dialer/resolve.go
+index 8fa48f6..58f6fb9 100644
+--- a/common/dialer/resolve.go
++++ b/common/dialer/resolve.go
+@@ -102,7 +102,7 @@ func (d *resolveDialer) DialContext(ctx context.Context, network string, destina
+ 	ctx = log.ContextWithOverrideLevel(ctx, log.LevelDebug)
+ 	addresses, err := d.router.Lookup(ctx, destination.Fqdn, d.queryOptions)
+ 	if err != nil {
+-		return nil, err
++		return nil, E.Cause(err, "resolve outbound address")
+ 	}
+ 	if d.parallel {
+ 		return N.DialParallel(ctx, d.dialer, network, destination, addresses, addresses[0].Is6(), d.fallbackDelay)
+@@ -122,7 +122,7 @@ func (d *resolveDialer) ListenPacket(ctx context.Context, destination M.Socksadd
+ 	ctx = log.ContextWithOverrideLevel(ctx, log.LevelDebug)
+ 	addresses, err := d.router.Lookup(ctx, destination.Fqdn, d.queryOptions)
+ 	if err != nil {
+-		return nil, err
++		return nil, E.Cause(err, "resolve outbound address")
+ 	}
+ 	conn, destinationAddress, err := N.ListenSerial(ctx, d.dialer, destination, addresses)
+ 	if err != nil {
+@@ -150,7 +150,7 @@ func (d *resolveParallelNetworkDialer) DialParallelInterface(ctx context.Context
+ 	ctx = log.ContextWithOverrideLevel(ctx, log.LevelDebug)
+ 	addresses, err := d.router.Lookup(ctx, destination.Fqdn, d.queryOptions)
+ 	if err != nil {
+-		return nil, err
++		return nil, E.Cause(err, "resolve outbound address")
+ 	}
+ 	if fallbackDelay == 0 {
+ 		fallbackDelay = d.fallbackDelay
+@@ -173,7 +173,7 @@ func (d *resolveParallelNetworkDialer) ListenSerialInterfacePacket(ctx context.C
+ 	ctx = log.ContextWithOverrideLevel(ctx, log.LevelDebug)
+ 	addresses, err := d.router.Lookup(ctx, destination.Fqdn, d.queryOptions)
+ 	if err != nil {
+-		return nil, err
++		return nil, E.Cause(err, "resolve outbound address")
+ 	}
+ 	if fallbackDelay == 0 {
+ 		fallbackDelay = d.fallbackDelay
+diff --git a/experimental/clashapi/raah_delay_error.go b/experimental/clashapi/raah_delay_error.go
+index 2602f76..d29b62d 100644
+--- a/experimental/clashapi/raah_delay_error.go
++++ b/experimental/clashapi/raah_delay_error.go
+@@ -32,8 +32,13 @@ func safeDelayErrorCode(err error) string {
+ 	var invalidCertificate x509.CertificateInvalidError
+ 	var hostname x509.HostnameError
+ 	var networkError net.Error
++	detail := strings.ToLower(err.Error())
+ 	switch {
+-	case errors.As(err, &dnsError):
++	case operation == "OUTBOUND" && strings.Contains(detail, "server certificate sha-256 pin mismatch"):
++		reason = "PIN"
++	case operation == "OUTBOUND" && strings.Contains(detail, "vless tcp header exchange"):
++		reason = "HEADER"
++	case operation == "OUTBOUND" && strings.Contains(detail, "resolve outbound address"), errors.As(err, &dnsError):
+ 		reason = "DNS"
+ 	case errors.As(err, &unknownAuthority), errors.As(err, &invalidCertificate), errors.As(err, &hostname):
+ 		reason = "CERTIFICATE"
+@@ -49,9 +54,9 @@ func safeDelayErrorCode(err error) string {
+ 		reason = "TIMEOUT"
+ 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+ 		reason = "CLOSED"
+-	case strings.Contains(strings.ToLower(err.Error()), "reality verification failed"):
++	case strings.Contains(detail, "reality verification failed"):
+ 		reason = "REALITY"
+-	case strings.Contains(strings.ToLower(err.Error()), "tls:"):
++	case strings.Contains(detail, "tls:"):
+ 		reason = "TLS"
+ 	}
+ 	return "RD-" + operation + "-" + reason
+diff --git a/experimental/clashapi/raah_delay_error_test.go b/experimental/clashapi/raah_delay_error_test.go
+index 862326e..b7c7ab9 100644
+--- a/experimental/clashapi/raah_delay_error_test.go
++++ b/experimental/clashapi/raah_delay_error_test.go
+@@ -3,6 +3,7 @@ package clashapi
+ import (
+ 	"context"
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"net"
+ 	"testing"
+@@ -20,6 +21,9 @@ func TestRaahSafeDelayCodes(t *testing.T) {
+ 		{io.EOF, "RD-OUTBOUND-CLOSED"},
+ 		{errors.New("reality verification failed"), "RD-OUTBOUND-REALITY"},
+ 		{errors.New("secret UUID or URI"), "RD-OUTBOUND-ERROR"},
++		{errors.New("server certificate SHA-256 pin mismatch"), "RD-OUTBOUND-PIN"},
++		{fmt.Errorf("VLESS TCP header exchange: %w", io.EOF), "RD-OUTBOUND-HEADER"},
++		{errors.New("resolve outbound address: exchange failed"), "RD-OUTBOUND-DNS"},
+ 	} {
+ 		if got := safeDelayErrorCode(&urltest.TestError{Operation: "OUTBOUND", Err: c.err}); got != c.want {
+ 			t.Fatalf("got %s want %s", got, c.want)

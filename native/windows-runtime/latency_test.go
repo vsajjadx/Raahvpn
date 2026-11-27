@@ -157,7 +157,7 @@ func TestHTTPSAlternativeUsesSameAuthenticatedOutbound(t *testing.T) {
 	}
 }
 func TestHTTPSDoesNotRetryOutboundOrCertificateFailure(t *testing.T) {
-	for _, code := range []string{"RD-OUTBOUND-REALITY", "RD-OUTBOUND-TIMEOUT", "RD-HTTPS-CERTIFICATE", "RD-HTTPS-private-secret"} {
+	for _, code := range []string{"RD-OUTBOUND-REALITY", "RD-OUTBOUND-PIN", "RD-OUTBOUND-HEADER", "RD-OUTBOUND-TIMEOUT", "RD-HTTPS-CERTIFICATE", "RD-HTTPS-private-secret"} {
 		count := 0
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			count++
