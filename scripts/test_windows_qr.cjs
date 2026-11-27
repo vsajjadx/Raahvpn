@@ -10,6 +10,7 @@ const project = path.resolve(__dirname, '..');
 const hostDir = path.join(project, 'desktop/windows');
 const go = process.env.RAAH_GO || 'go';
 const size = { width: 368, height: 680 };
+const subscriptionUrl = 'https://profiles.example.net/app/subscription?token=synthetic-qr-test';
 
 function compileHarness(binary) {
   return new Promise((resolve, reject) => {
@@ -66,7 +67,7 @@ async function main() {
       env: {
         ...process.env,
         RAAH_BROWSER_HARNESS: '1',
-        RAAH_BROWSER_QR_IMAGES: ['qr_blank.png', 'qr_profile.png', 'qr_subscription.jpg']
+        RAAH_BROWSER_QR_IMAGES: ['qr_blank.png', 'qr_profile.png', 'qr_small_logo.png']
           .map(name => path.join(project, 'test/fixtures', name)).join(path.delimiter),
       },
       stdio: ['ignore', 'pipe', 'inherit'],
@@ -99,7 +100,7 @@ async function main() {
     await page.route(`${address}api`, async route => {
       const request = route.request().postDataJSON();
       if (request.method !== 'fetchSubscription') return route.continue();
-      assert.equal(request.args.url, 'https://profiles.example.net/list?token=sample');
+      assert.equal(request.args.url, subscriptionUrl);
       downloads.push(request.args.url);
       return route.fulfill({json:{result:{body:'trojan://example-password@vpn.example.net:443#QR%20subscription'}}});
     });
@@ -146,7 +147,7 @@ async function main() {
     assert.equal(vault.profiles[0].server, 'example.com');
     await page.getByRole('button', {name:'Add profile or subscription', exact:true}).click();
     await pick('Choose QR image');
-    await waitForPayload('https://profiles.example.net/list?token=sample');
+    await waitForPayload(subscriptionUrl);
     assert.equal(downloads.length, 0);
     await submit();
     await page.getByRole('button', {name:'Choose QR image', exact:true}).waitFor({state:'hidden'});

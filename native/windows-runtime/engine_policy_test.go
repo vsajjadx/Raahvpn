@@ -17,10 +17,16 @@ func TestEngineAcceptsBundledTor(t *testing.T) {
 	}
 }
 func TestDirectRoutingAllowsBootstrapButRejectsDirectTraffic(t *testing.T) {
-	config := map[string]any{"outbounds": []any{map[string]any{"type": "direct", "tag": "bootstrap"}, map[string]any{"type": "vless", "tag": "proxy"}}, "dns": map[string]any{"servers": []any{map[string]any{"tag": "raah-bootstrap", "type": "tls", "server": "1.1.1.1", "server_port": float64(853), "tls": map[string]any{"server_name": "cloudflare-dns.com"}, "detour": "bootstrap"}}}, "route": map[string]any{"final": "proxy"}}
+	config := map[string]any{"outbounds": []any{map[string]any{"type": "direct", "tag": "bootstrap"}, map[string]any{"type": "vless", "tag": "proxy"}}, "dns": map[string]any{"servers": []any{map[string]any{"tag": "raah-bootstrap", "type": "https", "server": "1.1.1.1", "server_port": float64(443), "path": "/dns-query", "tls": map[string]any{"server_name": "cloudflare-dns.com", "enabled": true}, "detour": "bootstrap"}}}, "route": map[string]any{"final": "proxy"}}
 	if directRouting(config) {
 		t.Fatal("bootstrap resolution is not an application bypass")
 	}
+	dns := config["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+	dns["path"] = "/unrelated"
+	if !directRouting(config) {
+		t.Fatal("an arbitrary HTTPS path must not bypass the DNS policy")
+	}
+	dns["path"] = "/dns-query"
 	config["route"].(map[string]any)["rules"] = []any{map[string]any{"type": "logical", "rules": []any{map[string]any{"outbound": "bootstrap"}}}}
 	if !directRouting(config) {
 		t.Fatal("nested direct rule bypasses the protection policy")

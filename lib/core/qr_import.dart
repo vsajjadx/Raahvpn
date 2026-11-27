@@ -116,15 +116,50 @@ String? _readQrPixels(({Uint8List rgba, int width, int height}) image) {
         (rgba[offset + 2] + white);
   }
   final source = RGBLuminanceSource(image.width, image.height, pixels);
+  final text = _readQrSource(source);
+  if (text != null || image.width > 512 || image.height > 512) {
+    return text;
+  }
+
+  // A second pass gives small, anti-aliased QR modules more pixels to sample.
+  final width = image.width * 2;
+  final height = image.height * 2;
+  final scaled = Int8List(width * height);
+  final luminance = source.getMatrix();
+  for (var y = 0; y < height; y++) {
+    final top = (y ~/ 2) * image.width;
+    final bottom = y.isEven || y == height - 1 ? top : top + image.width;
+    for (var x = 0; x < width; x++) {
+      final left = x ~/ 2;
+      final right = x.isEven || x == width - 1 ? left : left + 1;
+      scaled[y * width + x] =
+          ((luminance[top + left] & 255) +
+              (luminance[top + right] & 255) +
+              (luminance[bottom + left] & 255) +
+              (luminance[bottom + right] & 255)) ~/
+          4;
+    }
+  }
+  return _readQrSource(
+    RGBLuminanceSource.crop(scaled, width, height, 0, 0, width, height),
+    tryGlobal: true,
+  );
+}
+
+String? _readQrSource(LuminanceSource source, {bool tryGlobal = false}) {
   final reader = QRCodeReader();
   final hints = DecodeHints()..put(DecodeHintType.tryHarder);
   for (final input in [source, source.invert()]) {
-    try {
-      return reader
-          .decode(BinaryBitmap(HybridBinarizer(input)), hints: hints)
-          .text;
-    } on ReaderException {
-      // Try the other polarity for white-on-black codes.
+    final binarizers = [
+      HybridBinarizer(input),
+      if (tryGlobal) GlobalHistogramBinarizer(input),
+    ];
+    for (final binarizer in binarizers) {
+      try {
+        return reader.decode(BinaryBitmap(binarizer), hints: hints).text;
+      } on ReaderException {
+        // Try the remaining thresholding and polarity combinations.
+      }
     }
   }
   return null;

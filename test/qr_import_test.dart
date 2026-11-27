@@ -55,6 +55,14 @@ void main() {
     expect(controller.profiles.single.name, 'QR subscription');
   });
 
+  test('a small logo QR with colored finders decodes from an image', () async {
+    final text = await decodeQrImage(await fixture('qr_small_logo.png'));
+    expect(
+      text,
+      'https://profiles.example.net/app/subscription?token=synthetic-qr-test',
+    );
+  });
+
   test('an image without a QR code is rejected', () async {
     await expectLater(
       decodeQrImage(await fixture('qr_blank.png')),

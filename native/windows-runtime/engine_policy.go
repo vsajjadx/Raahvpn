@@ -107,7 +107,10 @@ func directRouting(config map[string]any) bool {
 			if target == "" || targetsDirect(target) {
 				tls, _ := server["tls"].(map[string]any)
 				port, _ := server["server_port"].(float64)
-				if server["tag"] != "raah-bootstrap" || kind != "tls" || server["server"] != "1.1.1.1" || port != 853 || tls["server_name"] != "cloudflare-dns.com" {
+				legacyBootstrap := kind == "tls" && port == 853
+				httpsBootstrap := kind == "https" && port == 443 && server["path"] == "/dns-query" && tls["enabled"] == true && tls["insecure"] != true
+				if server["tag"] != "raah-bootstrap" || server["server"] != "1.1.1.1" ||
+					tls["server_name"] != "cloudflare-dns.com" || (!legacyBootstrap && !httpsBootstrap) {
 					return true
 				}
 			}

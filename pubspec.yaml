@@ -1,7 +1,7 @@
 name: raah
 description: A multi-protocol VPN client for Android and Windows.
 publish_to: none
-version: 0.3.19+22
+version: 0.3.20+23
 environment:
   sdk: ^3.14.0
 dependencies:

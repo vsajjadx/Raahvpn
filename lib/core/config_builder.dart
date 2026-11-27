@@ -174,12 +174,13 @@ class ConfigBuilder {
       );
     }
     // Resolve the proxy hostname without a dependency cycle, over encrypted DNS
-    // to a fixed IP. The resolver for application traffic travels through VPN.
+    // on HTTPS port 443. The resolver for application traffic travels through VPN.
     servers.add({
-      'type': 'tls',
+      'type': 'https',
       'tag': 'raah-bootstrap',
       'server': '1.1.1.1',
-      'server_port': 853,
+      'server_port': 443,
+      'path': '/dns-query',
       'tls': {'enabled': true, 'server_name': 'cloudflare-dns.com'},
       // DNS transports dial directly when detour is omitted. sing-box 1.14
       // rejects a detour to an otherwise unconfigured direct outbound at start.

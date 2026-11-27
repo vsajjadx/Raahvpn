@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import com.google.zxing.DecodeHintType
 import com.google.zxing.client.android.Intents
 import com.journeyapps.barcodescanner.CaptureActivity
 import io.flutter.embedding.android.FlutterActivity
@@ -252,6 +253,7 @@ class MainActivity : FlutterActivity() {
         val scan = Intent(this, CaptureActivity::class.java)
             .setAction(Intents.Scan.ACTION)
             .putExtra(Intents.Scan.FORMATS, "QR_CODE")
+            .putExtra(DecodeHintType.TRY_HARDER.name, true)
             .putExtra(Intents.Scan.PROMPT_MESSAGE, "Place the QR code inside the frame")
             .putExtra(Intents.Scan.BEEP_ENABLED, false)
             .putExtra(Intents.Scan.SCAN_TYPE, Intents.Scan.MIXED_SCAN)

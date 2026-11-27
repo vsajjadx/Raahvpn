@@ -309,7 +309,13 @@ void main() {
       final servers = dns['servers'] as List;
       expect(servers[0]['type'], 'https');
       expect(servers[0]['detour'], 'proxy');
-      expect(servers[1]['type'], 'tls');
+      expect(servers[1]['type'], 'https');
+      expect(servers[1]['server_port'], 443);
+      expect(servers[1]['path'], '/dns-query');
+      expect(servers[1]['tls'], {
+        'enabled': true,
+        'server_name': 'cloudflare-dns.com',
+      });
       expect(servers[1].containsKey('detour'), false);
       expect(servers[1]['server'], '1.1.1.1');
       expect((c['route'] as Map)['default_domain_resolver'], 'raah-bootstrap');
