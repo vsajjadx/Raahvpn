@@ -49,6 +49,10 @@ if [[ -d "$core_dir/.git" ]]; then
   core_dir="$source_stage"
 fi
 
+# Treat the extracted tree as its own root even inside a Git checkout.
+# Otherwise git apply can silently skip patches outside its current subdirectory.
+git -C "$core_dir" init --quiet
+
 # Apply the app patches only after verifying the pristine upstream source.
 for patch in sing-box-1.14.4-clash-delay-context.patch sing-box-1.14.4-bundled-tor.patch; do
   git -C "$core_dir" apply --check "$project_dir/patches/$patch"

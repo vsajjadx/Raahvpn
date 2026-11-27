@@ -27,6 +27,43 @@ void main() {
         'headers': {'Host': 'cdn.example.com'},
       });
     });
+    test(
+      'VLESS subscription preserves static TCP headers and certificate pin',
+      () {
+        final mask = jsonEncode({
+          'tcp': [
+            {
+              'type': 'header-custom',
+              'settings': {
+                'clients': [
+                  [
+                    {'type': 'hex', 'packet': '0102'},
+                  ],
+                ],
+                'servers': [
+                  [
+                    {'type': 'hex', 'packet': '0304'},
+                  ],
+                ],
+                'errors': [],
+              },
+            },
+          ],
+        });
+        final pin = '12' * 32;
+        final link =
+            'vless://$uuid@example.com:443?security=tls&type=tcp'
+            '&fm=${Uri.encodeQueryComponent(mask)}&pcs=$pin';
+        final parsed = ProfileImporter.parseSubscription(link);
+        final outbound =
+            (parsed.profiles.single.config['outbounds'] as List).single as Map;
+        expect(outbound['tcp_header'], {'client': 'AQI=', 'server': 'AwQ='});
+        expect(
+          outbound['tls']['certificate_sha256'],
+          base64Encode(List.filled(32, 0x12)),
+        );
+      },
+    );
     test('Reality requires a public key and enables uTLS', () {
       expect(
         () => ProfileImporter.parse(

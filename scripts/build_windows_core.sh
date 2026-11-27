@@ -32,6 +32,10 @@ else
   tar -xzf "$source_archive" -C "$source_stage"
   core_dir="$source_stage/sing-box-v1.14.4"
 fi
+# Treat the extracted tree as its own root even inside a Git checkout.
+# Otherwise git apply can silently skip patches outside its current subdirectory.
+git -C "$core_dir" init --quiet
+
 # Snapshot the app patches so concurrent edits cannot change build provenance.
 cp "$patch_file" "$source_stage/applied.patch"
 cp "$tor_patch" "$source_stage/bundled-tor.patch"
@@ -69,7 +73,7 @@ manifest = {
     'tor_wfp_source_sha256': {file.name: sha(file) for file in sorted(pathlib.Path(sys.argv[8]).glob('*.go'))},
     'bundled_protocol_patches': {
         name: sha(pathlib.Path(sys.argv[9]) / 'patches' / f'sing-box-1.14.4-{name}.patch')
-        for name in ['netstack', 'sstp', 'softether', 'masque', 'ikev2']
+        for name in ['netstack', 'sstp', 'softether', 'masque', 'ikev2', 'vless-xray']
     },
     'ikev2_dependencies_sha256': sha(pathlib.Path(sys.argv[9]) / 'third_party' / 'ikev2-dependencies.tar.gz'),
     'build_tags': sys.argv[4], 'build_ldflags': sys.argv[5],

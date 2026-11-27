@@ -4,7 +4,7 @@ These formats are supported by the bundled sing-box 1.14.4 engine and Raah adapt
 
 | Protocol | Import format | Requirements |
 | --- | --- | --- |
-| VLESS / Reality | `vless://` or JSON | Match the server UUID, transport, TLS/Reality settings, and flow. |
+| VLESS / Reality | `vless://` or JSON | Match the server UUID, transport, TLS/Reality settings, and flow. Raw TCP links support one static hexadecimal FinalMask header in each direction (`fm`) and a TLS certificate SHA-256 pin (`pcs`). |
 | VMess | `vmess://` or JSON | Uses the common encoded JSON format. Unrecognized parameters produce an error. |
 | Trojan | `trojan://` or JSON | Requires a password and valid TLS. |
 | Shadowsocks | `ss://` or JSON | Supports SIP002 and the engine's ciphers. Plugin compatibility depends on the configuration. |

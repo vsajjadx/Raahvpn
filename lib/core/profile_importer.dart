@@ -469,6 +469,8 @@ class ProfileImporter {
           'serviceName',
           'alpn',
           'encryption',
+          'fm',
+          'pcs',
           'packetEncoding',
           'headerType',
           'allowInsecure',
@@ -492,6 +494,22 @@ class ProfileImporter {
         }
         _tls(outbound, q, uri.host, defaultEnabled: false);
         _transport(outbound, q);
+        if (q.containsKey('fm')) {
+          if (outbound.containsKey('transport')) {
+            throw const FormatException('VLESS TCP headers require raw TCP.');
+          }
+          outbound['tcp_header'] = _vlessTcpHeader(q['fm']!);
+        }
+        if (q.containsKey('pcs')) {
+          if (q['security'] != 'tls') {
+            throw const FormatException('VLESS certificate pins require TLS.');
+          }
+          (outbound['tls'] as Map)['certificate_sha256'] = _hexBase64(
+            q['pcs']!,
+            minBytes: 32,
+            maxBytes: 32,
+          );
+        }
       case 'trojan':
         _query(q, {
           'security',
@@ -987,6 +1005,72 @@ class ProfileImporter {
     node['tls'] = tls;
   }
 
+  static Map<String, String> _vlessTcpHeader(String value) {
+    const unsupported = FormatException(
+      'VLESS FinalMask requires one static TCP header-custom exchange.',
+    );
+    final Map<String, dynamic> mask;
+    try {
+      mask = _map(jsonDecode(value));
+    } on FormatException {
+      throw unsupported;
+    }
+    final tcp = mask['tcp'];
+    if (mask.length != 1 || tcp is! List || tcp.length != 1) {
+      throw unsupported;
+    }
+    final header = _map(tcp.single);
+    if (header.length != 2 || header['type'] != 'header-custom') {
+      throw unsupported;
+    }
+    final settings = _map(header['settings']);
+    if (settings.keys.any(
+          (key) => !{'clients', 'servers', 'errors'}.contains(key),
+        ) ||
+        (settings.containsKey('errors') &&
+            (settings['errors'] is! List ||
+                (settings['errors'] as List).isNotEmpty))) {
+      throw unsupported;
+    }
+    String packet(String direction) {
+      final sequences = settings[direction];
+      if (sequences is! List ||
+          sequences.length != 1 ||
+          sequences.single is! List ||
+          (sequences.single as List).length != 1) {
+        throw unsupported;
+      }
+      final item = _map((sequences.single as List).single);
+      if (item.length != 2 ||
+          item['type'] != 'hex' ||
+          item['packet'] is! String) {
+        throw unsupported;
+      }
+      return _hexBase64(item['packet'] as String, minBytes: 1, maxBytes: 4096);
+    }
+
+    return {'client': packet('clients'), 'server': packet('servers')};
+  }
+
+  static String _hexBase64(
+    String text, {
+    required int minBytes,
+    required int maxBytes,
+  }) {
+    if (text.length.isOdd ||
+        text.length < minBytes * 2 ||
+        text.length > maxBytes * 2 ||
+        !RegExp(r'^[0-9a-fA-F]+$').hasMatch(text)) {
+      throw const FormatException(
+        'Invalid VLESS hexadecimal header or certificate pin.',
+      );
+    }
+    return base64Encode([
+      for (var i = 0; i < text.length; i += 2)
+        int.parse(text.substring(i, i + 2), radix: 16),
+    ]);
+  }
+
   static void _safeTls(Map<String, String> q) {
     for (final key in ['allowInsecure', 'allow_insecure', 'insecure']) {
       if (q[key] != null &&
@@ -1174,7 +1258,9 @@ class ProfileImporter {
         node[key] is String && (node[key] as String).isNotEmpty;
     if (type == 'ikev2') {
       if (hasString('psk')
-          ? !hasString('local_id') || node.containsKey('username') || node.containsKey('password')
+          ? !hasString('local_id') ||
+                node.containsKey('username') ||
+                node.containsKey('password')
           : !hasString('username') || !hasString('password')) {
         throw const FormatException(
           'IKEv2 requires username/password or a pre-shared key and local ID.',
@@ -1191,7 +1277,9 @@ class ProfileImporter {
     }
     if (type == 'masque' &&
         !{null, 'connect-ip', 'connect-udp'}.contains(node['mode'])) {
-      throw const FormatException('MASQUE mode must be connect-ip or connect-udp.');
+      throw const FormatException(
+        'MASQUE mode must be connect-ip or connect-udp.',
+      );
     }
     final tls = node['tls'];
     if (tls != null &&

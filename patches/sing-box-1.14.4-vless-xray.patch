@@ -1,0 +1,336 @@
+diff --git a/common/tls/certificate_pin.go b/common/tls/certificate_pin.go
+new file mode 100644
+index 0000000..0fe1dd1
+--- /dev/null
++++ b/common/tls/certificate_pin.go
+@@ -0,0 +1,56 @@
++package tls
++
++import (
++	"crypto/sha256"
++	"crypto/subtle"
++	"crypto/x509"
++	"time"
++
++	E "github.com/sagernet/sing/common/exceptions"
++)
++
++// A leaf pin authenticates the exact DER certificate. A CA pin authenticates a
++// chain to that certificate and still requires the server name to match.
++func pinnedCertificateVerifier(pin []byte, serverName string, now func() time.Time) func([][]byte, [][]*x509.Certificate) error {
++	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
++		if len(rawCerts) == 0 {
++			return E.New("server did not send a certificate")
++		}
++		leafHash := sha256.Sum256(rawCerts[0])
++		if subtle.ConstantTimeCompare(leafHash[:], pin) == 1 {
++			return nil
++		}
++		if serverName == "" {
++			return E.New("certificate pin requires a server name for CA verification")
++		}
++		roots := x509.NewCertPool()
++		intermediates := x509.NewCertPool()
++		pinnedCA := false
++		for _, raw := range rawCerts[1:] {
++			cert, err := x509.ParseCertificate(raw)
++			if err != nil {
++				return err
++			}
++			hash := sha256.Sum256(raw)
++			if cert.IsCA && subtle.ConstantTimeCompare(hash[:], pin) == 1 {
++				roots.AddCert(cert)
++				pinnedCA = true
++			} else {
++				intermediates.AddCert(cert)
++			}
++		}
++		if !pinnedCA {
++			return E.New("server certificate SHA-256 pin mismatch")
++		}
++		leaf, err := x509.ParseCertificate(rawCerts[0])
++		if err != nil {
++			return err
++		}
++		options := x509.VerifyOptions{Roots: roots, Intermediates: intermediates, DNSName: serverName}
++		if now != nil {
++			options.CurrentTime = now()
++		}
++		_, err = leaf.Verify(options)
++		return err
++	}
++}
+diff --git a/common/tls/certificate_pin_test.go b/common/tls/certificate_pin_test.go
+new file mode 100644
+index 0000000..0203c2c
+--- /dev/null
++++ b/common/tls/certificate_pin_test.go
+@@ -0,0 +1,26 @@
++package tls
++
++import (
++	"crypto/sha256"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestCertificatePin(t *testing.T) {
++	server := httptest.NewTLSServer(http.NotFoundHandler())
++	defer server.Close()
++	der := server.Certificate().Raw
++	pin := sha256.Sum256(der)
++	verify := pinnedCertificateVerifier(pin[:], "example.com", nil)
++	if err := verify([][]byte{der}, nil); err != nil {
++		t.Fatal(err)
++	}
++	pin[0] ^= 1
++	if err := verify([][]byte{der}, nil); err == nil {
++		t.Fatal("accepted certificate with wrong SHA-256")
++	}
++	if err := verify(nil, nil); err == nil {
++		t.Fatal("accepted missing certificate")
++	}
++}
+diff --git a/common/tls/client.go b/common/tls/client.go
+index 7b30368..eb62e89 100644
+--- a/common/tls/client.go
++++ b/common/tls/client.go
+@@ -80,6 +80,16 @@ type ClientOptions struct {
+ }
+ 
+ func NewClientWithOptions(options ClientOptions) (Config, error) {
++	tlsOptions := options.Options
++	if pin := tlsOptions.CertificateSHA256; pin != nil {
++		if len(pin) != 32 || !tlsOptions.Enabled || tlsOptions.Insecure || tlsOptions.DisableSNI ||
++			(tlsOptions.Engine != "" && tlsOptions.Engine != C.TLSEngineGo) ||
++			(tlsOptions.Reality != nil && tlsOptions.Reality.Enabled) ||
++			(tlsOptions.ECH != nil && tlsOptions.ECH.Enabled) ||
++			len(tlsOptions.CertificatePublicKeySHA256) > 0 || len(tlsOptions.Certificate) > 0 || tlsOptions.CertificatePath != "" {
++			return nil, E.New("certificate_sha256 requires a 32-byte pin and Go TLS with no other trust options")
++		}
++	}
+ 	if !options.Options.Enabled {
+ 		return nil, nil
+ 	}
+diff --git a/common/tls/std_client.go b/common/tls/std_client.go
+index 80fa6cb..0d7ee0e 100644
+--- a/common/tls/std_client.go
++++ b/common/tls/std_client.go
+@@ -129,6 +129,10 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
+ 	var tlsConfig tls.Config
+ 	tlsConfig.Time = ntp.TimeFuncFromContext(ctx)
+ 	tlsConfig.RootCAs = adapter.RootPoolFromContext(ctx)
++	if pin := options.CertificateSHA256; pin != nil {
++		tlsConfig.InsecureSkipVerify = true
++		tlsConfig.VerifyPeerCertificate = pinnedCertificateVerifier(pin, serverName, tlsConfig.Time)
++	}
+ 	if options.Insecure {
+ 		tlsConfig.InsecureSkipVerify = options.Insecure
+ 	} else if options.DisableSNI {
+diff --git a/common/tls/utls_client.go b/common/tls/utls_client.go
+index 16d0352..44a494f 100644
+--- a/common/tls/utls_client.go
++++ b/common/tls/utls_client.go
+@@ -202,6 +202,10 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
+ 	var tlsConfig utls.Config
+ 	tlsConfig.Time = ntp.TimeFuncFromContext(ctx)
+ 	tlsConfig.RootCAs = adapter.RootPoolFromContext(ctx)
++	if pin := options.CertificateSHA256; pin != nil {
++		tlsConfig.InsecureSkipVerify = true
++		tlsConfig.VerifyPeerCertificate = pinnedCertificateVerifier(pin, serverName, tlsConfig.Time)
++	}
+ 	if options.Insecure {
+ 		tlsConfig.InsecureSkipVerify = options.Insecure
+ 	} else if options.DisableSNI {
+diff --git a/option/tls.go b/option/tls.go
+index 5c807d6..ca1fa7e 100644
+--- a/option/tls.go
++++ b/option/tls.go
+@@ -118,6 +118,7 @@ type OutboundTLSOptions struct {
+ 	Certificate                badoption.Listable[string]          `json:"certificate,omitempty"`
+ 	CertificatePath            string                              `json:"certificate_path,omitempty"`
+ 	CertificatePublicKeySHA256 badoption.Listable[[]byte]          `json:"certificate_public_key_sha256,omitempty"`
++	CertificateSHA256          []byte                              `json:"certificate_sha256,omitempty"`
+ 	ClientCertificate          badoption.Listable[string]          `json:"client_certificate,omitempty"`
+ 	ClientCertificatePath      string                              `json:"client_certificate_path,omitempty"`
+ 	ClientKey                  badoption.Listable[string]          `json:"client_key,omitempty"`
+diff --git a/option/vless.go b/option/vless.go
+index 1f13537..c2f884d 100644
+--- a/option/vless.go
++++ b/option/vless.go
+@@ -21,7 +21,13 @@ type VLESSOutboundOptions struct {
+ 	Flow    string      `json:"flow,omitempty"`
+ 	Network NetworkList `json:"network,omitempty"`
+ 	OutboundTLSOptionsContainer
++	TCPHeader      *VLESSTCPHeader           `json:"tcp_header,omitempty"`
+ 	Multiplex      *OutboundMultiplexOptions `json:"multiplex,omitempty"`
+ 	Transport      *V2RayTransportOptions    `json:"transport,omitempty"`
+ 	PacketEncoding *string                   `json:"packet_encoding,omitempty"`
+ }
++
++type VLESSTCPHeader struct {
++	Client []byte `json:"client"`
++	Server []byte `json:"server"`
++}
+diff --git a/protocol/vless/outbound.go b/protocol/vless/outbound.go
+index c0ece0a..c9e9587 100644
+--- a/protocol/vless/outbound.go
++++ b/protocol/vless/outbound.go
+@@ -52,6 +52,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if header := options.TCPHeader; header != nil {
++		if options.Transport != nil || len(header.Client) == 0 || len(header.Server) == 0 ||
++			len(header.Client) > 4096 || len(header.Server) > 4096 {
++			return nil, E.New("VLESS TCP headers require raw TCP and 1 to 4096 bytes per direction")
++		}
++		outboundDialer = tcpHeaderDialer{Dialer: outboundDialer, header: *header}
++	}
+ 	outbound := &Outbound{
+ 		Adapter:    outbound.NewAdapterWithDialerOptions(C.TypeVLESS, tag, options.Network.Build(), options.DialerOptions),
+ 		logger:     logger,
+diff --git a/protocol/vless/tcp_header.go b/protocol/vless/tcp_header.go
+new file mode 100644
+index 0000000..ae0a3f0
+--- /dev/null
++++ b/protocol/vless/tcp_header.go
+@@ -0,0 +1,62 @@
++package vless
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"time"
++
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++	E "github.com/sagernet/sing/common/exceptions"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++type tcpHeaderDialer struct {
++	N.Dialer
++	header option.VLESSTCPHeader
++}
++
++// Exchange the static headers before TLS or VLESS gets the connection.
++func (d tcpHeaderDialer) DialContext(ctx context.Context, network string, addr M.Socksaddr) (net.Conn, error) {
++	conn, err := d.Dialer.DialContext(ctx, network, addr)
++	if err != nil {
++		return nil, err
++	}
++	if err = d.exchange(ctx, conn); err != nil {
++		conn.Close()
++		return nil, E.Cause(err, "VLESS TCP header exchange")
++	}
++	return conn, nil
++}
++
++func (d tcpHeaderDialer) exchange(ctx context.Context, conn net.Conn) error {
++	ctx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
++	defer cancel()
++	deadline, _ := ctx.Deadline()
++	if err := conn.SetDeadline(deadline); err != nil {
++		return err
++	}
++	stop := context.AfterFunc(ctx, func() { conn.Close() })
++	defer stop()
++	n, err := conn.Write(d.header.Client)
++	if err != nil {
++		return err
++	}
++	if n != len(d.header.Client) {
++		return io.ErrShortWrite
++	}
++	reply := make([]byte, len(d.header.Server))
++	if _, err := io.ReadFull(conn, reply); err != nil {
++		return err
++	}
++	if !bytes.Equal(reply, d.header.Server) {
++		return E.New("unexpected server header")
++	}
++	if !stop() {
++		return ctx.Err()
++	}
++	return conn.SetDeadline(time.Time{})
++}
+diff --git a/protocol/vless/tcp_header_test.go b/protocol/vless/tcp_header_test.go
+new file mode 100644
+index 0000000..5b3d8e8
+--- /dev/null
++++ b/protocol/vless/tcp_header_test.go
+@@ -0,0 +1,69 @@
++package vless
++
++import (
++	"context"
++	"io"
++	"net"
++	"testing"
++
++	"github.com/sagernet/sing-box/option"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++type pipeDialer struct {
++	N.Dialer
++	conn net.Conn
++}
++
++func (d pipeDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
++	return d.conn, nil
++}
++
++func TestStaticTCPHeader(t *testing.T) {
++	for _, tc := range []struct {
++		name, response string
++		wantErr        bool
++	}{
++		{"match", "pong", false},
++		{"mismatch", "xxxx", true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			client, server := net.Pipe()
++			defer server.Close()
++			dialer := tcpHeaderDialer{
++				Dialer: pipeDialer{conn: client},
++				header: option.VLESSTCPHeader{Client: []byte("ping"), Server: []byte("pong")},
++			}
++			writeDone := make(chan error, 1)
++			go func() {
++				prefix := make([]byte, 4)
++				if _, err := io.ReadFull(server, prefix); err != nil {
++					writeDone <- err
++					return
++				}
++				if string(prefix) != "ping" {
++					writeDone <- io.ErrUnexpectedEOF
++					return
++				}
++				_, err := io.WriteString(server, tc.response+"data")
++				writeDone <- err
++			}()
++			conn, err := dialer.DialContext(context.Background(), N.NetworkTCP, M.Socksaddr{})
++			if (err != nil) != tc.wantErr {
++				t.Fatalf("dial error = %v, want error = %t", err, tc.wantErr)
++			}
++			if tc.wantErr {
++				return
++			}
++			defer conn.Close()
++			payload := make([]byte, 4)
++			if _, err = io.ReadFull(conn, payload); err != nil || string(payload) != "data" {
++				t.Fatalf("payload = %q, error = %v", payload, err)
++			}
++			if err = <-writeDone; err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
++}
