@@ -938,6 +938,15 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 const Divider(color: line, height: 1),
                 _SettingSwitch(
+                  title: 'Bypass Iranian traffic',
+                  subtitle: 'Connect directly to Iranian domains, IP ranges, and recognized apps.',
+                  value: settings.bypassIran,
+                  onChanged: locked
+                      ? null
+                      : (value) => _save(settings.copyWith(bypassIran: value)),
+                ),
+                const Divider(color: line, height: 1),
+                _SettingSwitch(
                   title: 'Strict routing',
                   subtitle: 'Applies strict_route rules when starting the VPN engine.',
                   value: settings.strictRoute,

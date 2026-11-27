@@ -1,7 +1,7 @@
 name: raah
 description: A multi-protocol VPN client for Android and Windows.
 publish_to: none
-version: 0.3.25+28
+version: 0.3.26+29
 environment:
   sdk: ^3.14.0
 dependencies:
@@ -24,6 +24,7 @@ flutter:
   uses-material-design: true
   assets:
     - assets/flags/
+    - assets/routing/iran.json
   fonts:
     - family: Vazirmatn
       fonts:

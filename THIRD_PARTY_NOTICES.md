@@ -4,6 +4,7 @@ Raah's original source is licensed under **GPL-3.0-or-later**. Copyright (C) 202
 
 ## VPN core
 
+- The bundled Iran domain and IP routing data comes from [Chocolate4U/Iran-sing-box-rules](https://github.com/Chocolate4U/Iran-sing-box-rules/tree/99e8211732df9597b413bfb5a1f0d59b4d9d0e2a) (GPL-3.0). Raah decompiles `geosite-ir.srs` and `geoip-ir.srs` to JSON and normalizes the country-code suffixes.
 - **sing-box 1.14.4**, Copyright (C) 2022 nekohasekai, GPL-3.0-or-later. Source commit: [`c005f35300ce76427dc285481ec5695f5b179cd2`](https://github.com/SagerNet/sing-box/tree/c005f35300ce76427dc285481ec5695f5b179cd2). The upstream notice is preserved in [docs/licenses/sing-box.LICENSE](docs/licenses/sing-box.LICENSE). Upstream also restricts using its name or implying association without prior consent; Raah is an independent client and is not an official sing-box product.
 - Windows obtains `libcronet.dll` from the verified official `sing-box-1.14.4-windows-amd64.zip` (SHA-256 `99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df`). `scripts/build_windows_core.sh` builds `sing-box.exe` from the verified source with the complete upstream Windows feature tags. The installed manifest identifies the actual binary and patch.
 - Both platforms apply `patches/sing-box-1.14.4-clash-delay-context.patch`. It preserves the TLS 1.3 key shares selected by Reality fingerprints for compatibility with current Xray servers, and retains the engine's trust store in Real Delay. Certificate verification remains enabled.

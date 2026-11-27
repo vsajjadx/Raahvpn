@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../core/controller.dart';
-import '../core/models.dart';
 import 'widgets.dart';
 
 class ProtectionPanel extends StatefulWidget {
@@ -125,9 +124,7 @@ class _ProtectionPanelState extends State<ProtectionPanel>
       final wfp = protection['mode'] == 'wfp';
       final available = protection['statusAvailable'] == true;
       final enabled = protection['enabled'] == true;
-      final fullTunnel =
-          widget.vpn.settings.routingMode == RoutingMode.all &&
-          !widget.vpn.settings.bypassLan;
+      final fullTunnel = !widget.vpn.settings.usesDirectRouting;
       return Panel(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -259,7 +256,7 @@ class _ProtectionPanelState extends State<ProtectionPanel>
               ),
               if (!fullTunnel && !enabled)
                 const Notice(
-                  text: 'Choose All apps and turn off local network access to enable protection.',
+                  text: 'Choose All apps and turn off local network access and Iranian traffic bypass to enable protection.',
                 ),
               if (fullTunnel && !enabled && widget.vpn.status.isConnected)
                 const Notice(

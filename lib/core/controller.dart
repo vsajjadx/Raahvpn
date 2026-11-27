@@ -7,6 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'config_builder.dart';
+import 'iran_routing.dart';
 import 'latency.dart';
 import 'models.dart';
 import 'profile_importer.dart';
@@ -596,6 +597,7 @@ class VpnController extends ChangeNotifier {
   List<VpnProfile> _profiles = [];
   VpnProfile? _runningProfile;
   VpnSettings _settings = const VpnSettings();
+  IranRouting? _iranRouting;
   String? _selectedId;
   VpnStatus _status = const VpnStatus(state: 'disconnected');
   EngineCapabilities _capabilities = const EngineCapabilities(
@@ -697,6 +699,16 @@ class VpnController extends ChangeNotifier {
     } catch (_) {
       _bootError = 'Saved data could not be read. Saving is disabled to protect your existing data.';
       _log(_bootError!, level: 'error');
+    }
+    if (_settings.bypassIran) {
+      try {
+        _iranRouting = await IranRouting.load();
+      } catch (_) {
+        _log(
+          'The bundled Iranian routing rules could not be loaded.',
+          level: 'error',
+        );
+      }
     }
     try {
       _capabilities = await _runtime.capabilities();
@@ -853,7 +865,7 @@ class VpnController extends ChangeNotifier {
     _assertEditable();
     if (_protection['enabled'] == true &&
         _protection['mode'] == 'wfp' &&
-        (settings.routingMode != RoutingMode.all || settings.bypassLan)) {
+        settings.usesDirectRouting) {
       throw const FormatException(
         'Turn off persistent Windows network protection before using direct routing.',
       );
@@ -872,6 +884,16 @@ class VpnController extends ChangeNotifier {
     }
     if (settings.mtu < 1280 || settings.mtu > 9000) {
       throw const FormatException('MTU must be between 1280 and 9000.');
+    }
+    if (settings.bypassIran && _iranRouting == null) {
+      try {
+        _iranRouting = await IranRouting.load();
+      } catch (_) {
+        throw const FormatException(
+          'The bundled Iranian routing rules could not be loaded.',
+        );
+      }
+      _assertEditable();
     }
     await _clearQuickSettingsProfile();
     await _saveSetting('raah.settings.v1', jsonEncode(settings.toJson()));
@@ -957,6 +979,7 @@ class VpnController extends ChangeNotifier {
     ConfigBuilder.build(
       profile,
       _settings,
+      iranRouting: _iranRouting,
       platform: defaultTargetPlatform == TargetPlatform.android
           ? 'android'
           : 'windows',
@@ -1228,9 +1251,9 @@ class VpnController extends ChangeNotifier {
             'Disconnect, turn on network protection, then reconnect.',
           );
         }
-        if (_settings.routingMode != RoutingMode.all || _settings.bypassLan) {
+        if (_settings.usesDirectRouting) {
           throw const FormatException(
-            'For persistent network protection, select All apps and turn off LAN bypass.',
+            'Select All apps and turn off local network access and Iranian traffic bypass before enabling protection.',
           );
         }
       }
@@ -1260,7 +1283,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.25',
+    'appVersion': '0.3.26',
     'platform': preview
         ? 'browser'
         : desktopHost
@@ -1291,6 +1314,7 @@ class VpnController extends ChangeNotifier {
       'ipv6': _settings.ipv6,
       'mtu': _settings.mtu,
       'bypassLan': _settings.bypassLan,
+      'bypassIran': _settings.bypassIran,
     },
     'logs': _logs
         .map(

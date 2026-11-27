@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'iran_routing.dart';
 import 'models.dart';
 
 class ConfigBuilder {
@@ -8,7 +9,14 @@ class ConfigBuilder {
     VpnProfile profile,
     VpnSettings settings, {
     required String platform,
+    IranRouting? iranRouting,
   }) {
+    final iran = settings.bypassIran ? iranRouting : null;
+    if (settings.bypassIran && iran == null) {
+      throw const FormatException(
+        'The bundled Iranian routing rules could not be loaded.',
+      );
+    }
     if (settings.mtu < 1280 || settings.mtu > 9000) {
       throw const FormatException('MTU must be between 1280 and 9000.');
     }
@@ -67,6 +75,28 @@ class ConfigBuilder {
       );
     }
     outbounds.add({'type': 'direct', 'tag': 'raah-direct'});
+    if (iran != null) {
+      final ruleSets = route['rule_set'] as List? ?? [];
+      if (ruleSets.any(
+            (ruleSet) =>
+                ruleSet is Map &&
+                {
+                  IranRouting.domains,
+                  IranRouting.addresses,
+                }.contains(ruleSet['tag']),
+          ) ||
+          nodes.any((node) => node['tag'] == IranRouting.direct)) {
+        throw const FormatException(
+          'Imported routing tags conflict with Iranian bypass.',
+        );
+      }
+      route['rule_set'] = [...ruleSets, ...iran.ruleSets];
+      outbounds.add({
+        'type': 'direct',
+        'tag': IranRouting.direct,
+        'domain_resolver': IranRouting.dns,
+      });
+    }
     config['outbounds'] = outbounds;
     final inbounds = (config['inbounds'] as List? ?? [])
         .map((x) => Map<String, dynamic>.from(x as Map))
@@ -149,6 +179,17 @@ class ConfigBuilder {
         'outbound': 'raah-direct',
       });
     }
+    if (iran != null) {
+      rules.add({
+        'rule_set': [IranRouting.domains, IranRouting.addresses],
+        'action': 'route',
+        'outbound': IranRouting.direct,
+      });
+      final app = IranRouting.appMatch(platform);
+      if (app.isNotEmpty) {
+        rules.add({...app, 'action': 'route', 'outbound': IranRouting.direct});
+      }
+    }
     final existingRules = route['rules'];
     if (existingRules != null && existingRules is! List) {
       throw const FormatException('route.rules must be an array.');
@@ -229,6 +270,17 @@ class ConfigBuilder {
       });
       dnsMap['final'] = 'raah-dns';
       dnsMap['strategy'] = settings.ipv6 ? 'prefer_ipv4' : 'ipv4_only';
+    }
+    if (iran != null) {
+      servers.add({'tag': IranRouting.dns, 'type': 'local'});
+      dnsMap['rules'] = [
+        {
+          'rule_set': [IranRouting.domains],
+          'action': 'route',
+          'server': IranRouting.dns,
+        },
+        ...dnsMap['rules'] as List? ?? [],
+      ];
     }
     if (nodes.any((node) => node['type'] == 'tor' && node['tag'] == target)) {
       final fake = servers.whereType<Map>()

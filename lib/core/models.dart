@@ -26,6 +26,7 @@ class VpnSettings {
     this.routingMode = RoutingMode.all,
     this.apps = const [],
     this.bypassLan = false,
+    this.bypassIran = false,
     this.ipv6 = true,
     this.dns = DnsProvider.cloudflare,
     this.customDns = 'https://1.1.1.1/dns-query',
@@ -36,6 +37,7 @@ class VpnSettings {
   final RoutingMode routingMode;
   final List<AppRule> apps;
   final bool bypassLan;
+  final bool bypassIran;
   final bool ipv6;
   final DnsProvider dns;
   final String customDns;
@@ -43,10 +45,14 @@ class VpnSettings {
   final bool strictRoute;
   final bool autoFailover;
 
+  bool get usesDirectRouting =>
+      routingMode != RoutingMode.all || bypassLan || bypassIran;
+
   VpnSettings copyWith({
     RoutingMode? routingMode,
     List<AppRule>? apps,
     bool? bypassLan,
+    bool? bypassIran,
     bool? ipv6,
     DnsProvider? dns,
     String? customDns,
@@ -57,6 +63,7 @@ class VpnSettings {
     routingMode: routingMode ?? this.routingMode,
     apps: apps ?? this.apps,
     bypassLan: bypassLan ?? this.bypassLan,
+    bypassIran: bypassIran ?? this.bypassIran,
     ipv6: ipv6 ?? this.ipv6,
     dns: dns ?? this.dns,
     customDns: customDns ?? this.customDns,
@@ -68,6 +75,7 @@ class VpnSettings {
     'routingMode': routingMode.name,
     'apps': apps.map((a) => a.toJson()).toList(),
     'bypassLan': bypassLan,
+    'bypassIran': bypassIran,
     'ipv6': ipv6,
     'dns': dns.name,
     'customDns': customDns,
@@ -84,6 +92,7 @@ class VpnSettings {
         .map((x) => AppRule.fromJson(Map<String, dynamic>.from(x as Map)))
         .toList(),
     bypassLan: json['bypassLan'] as bool? ?? false,
+    bypassIran: json['bypassIran'] as bool? ?? false,
     ipv6: json['ipv6'] as bool? ?? true,
     dns: DnsProvider.values.firstWhere(
       (x) => x.name == json['dns'],
