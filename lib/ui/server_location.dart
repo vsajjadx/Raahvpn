@@ -127,22 +127,14 @@ class CountryFlagBackdrop extends StatelessWidget {
       children: [
         Positioned.fill(
           child: IgnorePointer(
-            child: ShaderMask(
-              shaderCallback: (bounds) => const RadialGradient(
-                colors: [Colors.white, Colors.transparent],
-                stops: [.48, 1],
-                radius: .86,
-              ).createShader(bounds),
-              blendMode: BlendMode.dstIn,
-              child: Opacity(
-                opacity: .4,
-                child: Image.asset(
-                  path,
-                  key: const ValueKey('connection-country-background'),
-                  fit: BoxFit.contain,
-                  excludeFromSemantics: true,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                ),
+            child: Opacity(
+              opacity: .4,
+              child: Image.asset(
+                path,
+                key: const ValueKey('connection-country-background'),
+                fit: BoxFit.fill,
+                excludeFromSemantics: true,
+                errorBuilder: (_, _, _) => const SizedBox.shrink(),
               ),
             ),
           ),

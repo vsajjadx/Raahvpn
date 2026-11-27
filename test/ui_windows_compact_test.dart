@@ -79,6 +79,11 @@ void main() {
         (tester.widget<Image>(background).image as AssetImage).assetName,
         'assets/flags/jp.png',
       );
+      expect(tester.widget<Image>(background).fit, BoxFit.fill);
+      expect(
+        find.ancestor(of: background, matching: find.byType(ShaderMask)),
+        findsNothing,
+      );
       expect(flag.hitTestable(), findsOneWidget);
       await tester.tap(find.byTooltip('Choose server').hitTestable());
       await tester.pumpAndSettle();
