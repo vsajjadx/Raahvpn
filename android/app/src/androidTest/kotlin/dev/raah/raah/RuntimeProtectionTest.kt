@@ -177,15 +177,7 @@ class RuntimeProtectionTest(private val context: Context) {
         check(Libbox.version().removePrefix("v") == "1.14.4")
     }
 
-    fun quickSettingsActivityLaunchIsOneUseAndNeverCarriesCredentials() {
-        val intent = QuickSettingsActions.activityIntent(context, connect = true)
-        check(intent.action == QuickSettingsActions.ACTION_CONNECT)
-        check(intent.extras!!.keySet().size == 1)
-        check(!intent.hasExtra("config") && !intent.hasExtra("password") && !intent.hasExtra("packages"))
-        check(QuickSettingsActions.consumeActivityIntent(intent))
-        check(!QuickSettingsActions.consumeActivityIntent(intent))
-        check(!QuickSettingsActions.consumeActivityIntent(android.content.Intent(QuickSettingsActions.ACTION_CONNECT)))
-        check(!QuickSettingsActions.consumeActivityIntent(QuickSettingsActions.activityIntent(context, connect = false)))
+    fun quickSettingsServiceIntentNeverCarriesCredentials() {
         val service = QuickSettingsActions.serviceIntent(context, 913L)
         check(service.extras!!.keySet() == setOf(RaahVpnService.EXTRA_TILE_GENERATION))
         check(service.getLongExtra(RaahVpnService.EXTRA_TILE_GENERATION, -1L) == 913L)
@@ -198,6 +190,8 @@ class RuntimeProtectionTest(private val context: Context) {
         check(QuickSettingsTileState.fromRuntime("connected", true, true).mode == QuickSettingsMode.ACTIVE)
         check(QuickSettingsTileState.fromRuntime("disconnecting", true, true).mode == QuickSettingsMode.UNAVAILABLE)
         check(QuickSettingsTileState.fromRuntime("error", false, false).subtitle == "Set up in Raah")
+        check(QuickSettingsTileState.fromRuntime("disconnected", false, true, hasPermission = false).subtitle == "Set up in Raah")
+        check(QuickSettingsTileState.fromRuntime("disconnected", false, true).subtitle == "Tap to connect")
     }
 
     fun oldServiceGenerationCannotCancelOrOverwriteNewTileStart() {
@@ -264,7 +258,7 @@ class RuntimeProtectionInstrumentation : Instrumentation() {
             "realDelayRejectsDirectFallbackAndAcceptsActiveEndpoints" to suite::realDelayRejectsDirectFallbackAndAcceptsActiveEndpoints,
             "realDelayControlRequestAuthenticatesAndRejectsFailure" to suite::realDelayControlRequestAuthenticatesAndRejectsFailure,
             "packagedNativeCoreIsThePinnedCompatibleVersion" to suite::packagedNativeCoreIsThePinnedCompatibleVersion,
-            "quickSettingsActivityLaunchIsOneUseAndNeverCarriesCredentials" to suite::quickSettingsActivityLaunchIsOneUseAndNeverCarriesCredentials,
+            "quickSettingsServiceIntentNeverCarriesCredentials" to suite::quickSettingsServiceIntentNeverCarriesCredentials,
             "quickSettingsStateUsesLiveRuntimeRatherThanSavedCredentials" to suite::quickSettingsStateUsesLiveRuntimeRatherThanSavedCredentials,
             "oldServiceGenerationCannotCancelOrOverwriteNewTileStart" to suite::oldServiceGenerationCannotCancelOrOverwriteNewTileStart,
             "activeReplacementRequiresTheCurrentConnectedGeneration" to suite::activeReplacementRequiresTheCurrentConnectedGeneration,

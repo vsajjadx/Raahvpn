@@ -6,7 +6,6 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -56,6 +55,24 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "capabilities" -> result.success(capabilities())
                     "status" -> result.success(VpnRuntime.status())
+                    "saveQuickSettingsProfile" -> {
+                        val config = call.argument<String>("config")
+                        val packages = call.argument<List<String>>("packages") ?: emptyList()
+                        val mode = call.argument<String>("appsMode") ?: "all"
+                        if (config.isNullOrBlank() || packages.size > 2048) {
+                            result.error("INVALID_INPUT", "Provide a valid Quick Settings VPN profile.", null)
+                        } else worker.execute {
+                            val saved = runCatching {
+                                if (VpnService.prepare(applicationContext) == null) {
+                                    QuickSettingsProfiles.update(applicationContext, RuntimeProfileStore.Profile(config, mode, packages))
+                                }
+                            }.isSuccess
+                            main.post {
+                                if (saved) result.success(true)
+                                else result.error("TILE_PROFILE_SAVE_FAILED", "Could not save the Quick Settings VPN profile.", null)
+                            }
+                        }
+                    }
                     "clearQuickSettingsProfile" -> {
                         if (VpnRuntime.status()["externalStart"] == true && VpnRuntime.status()["state"] == "connecting")
                             QuickSettingsActions.stop(applicationContext)
@@ -156,42 +173,6 @@ class MainActivity : FlutterActivity() {
                 }
                 override fun onCancel(arguments: Any?) { eventSink = null }
             })
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        handleQuickSettingsIntent(intent)
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleQuickSettingsIntent(intent)
-    }
-
-    private fun handleQuickSettingsIntent(intent: Intent) {
-        if (!QuickSettingsActions.consumeActivityIntent(intent)) return
-        setIntent(Intent(intent).setAction(Intent.ACTION_MAIN))
-        if (VpnRuntime.status()["state"] in setOf("connecting", "connected", "disconnecting") || RaahVpnService.instance != null) return
-        val token = VpnRuntime.beginRestoration(externalStart = true)
-        worker.execute {
-            val profile = runCatching { QuickSettingsProfiles.load(applicationContext) }.getOrNull()
-            main.post {
-                if (!VpnRuntime.isGeneration(token)) return@post
-                if (profile == null) {
-                    VpnRuntime.cancel()
-                    VpnRuntime.publish("disconnected", "Select a profile to connect.")
-                    return@post
-                }
-                val restored = VpnRuntime.finishRestoration(token, profile, externalStart = true) ?: return@post
-                VpnRuntime.pending = restored
-                permissionRequest = restored
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
-                } else prepareVpn(restored)
-            }
-        }
     }
 
     private fun capabilities(): Map<String, Any?> = ProtectionStatus.snapshot(this) + try {

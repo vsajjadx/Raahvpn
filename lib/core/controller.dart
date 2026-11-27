@@ -723,6 +723,7 @@ class VpnController extends ChangeNotifier {
       );
     }
     await refreshProtection();
+    if (_storageReady) await _saveQuickSettingsProfile();
     _ready = true;
     _busy = false;
     if (_status.isConnected) _scheduleLatency();
@@ -763,6 +764,7 @@ class VpnController extends ChangeNotifier {
       _profiles = updated;
       _selectedId ??= imported.first.id;
       await _saveSetting('raah.selected.v1', _selectedId!);
+      await _saveQuickSettingsProfile();
       _log('Imported ${imported.length} profile(s).');
       return imported.length;
     } finally {
@@ -786,6 +788,7 @@ class VpnController extends ChangeNotifier {
     await _saveProfiles(updated);
     _profiles = updated;
     _selectedId ??= profile.id;
+    await _saveQuickSettingsProfile();
     _notify();
   }
 
@@ -831,6 +834,7 @@ class VpnController extends ChangeNotifier {
       }
     }
     _log('Profile deleted.');
+    await _saveQuickSettingsProfile();
     _notify();
   }
 
@@ -854,6 +858,8 @@ class VpnController extends ChangeNotifier {
       _selectedId = id;
       if (config != null && generation == _generation) {
         await _replaceActiveTunnel(profile, config, generation);
+      } else if (generation == _generation) {
+        await _saveQuickSettingsProfile();
       }
     } finally {
       if (generation == _generation) _busy = false;
@@ -898,6 +904,7 @@ class VpnController extends ChangeNotifier {
     await _clearQuickSettingsProfile();
     await _saveSetting('raah.settings.v1', jsonEncode(settings.toJson()));
     _settings = settings;
+    await _saveQuickSettingsProfile();
     _log('Settings saved.');
     _notify();
   }
@@ -1283,7 +1290,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.26',
+    'appVersion': '0.3.27',
     'platform': preview
         ? 'browser'
         : desktopHost
@@ -1496,6 +1503,7 @@ class VpnController extends ChangeNotifier {
         );
       }
       await _applyActiveSubscriptionUpdate(oldIds, generationAtRefresh);
+      await _saveQuickSettingsProfile();
     } catch (error) {
       final message = error is FormatException
           ? error.message.toString()
@@ -1628,7 +1636,29 @@ class VpnController extends ChangeNotifier {
       }
     }
     _log('Subscription deleted.');
+    await _saveQuickSettingsProfile();
     _notify();
+  }
+
+  Future<void> _saveQuickSettingsProfile() async {
+    final profile = selectedProfile;
+    if (_disposed || profile == null || _status.isBusy || _status.isConnected) {
+      return;
+    }
+    if (_runtime case final QuickSettingsRuntime runtime) {
+      try {
+        await runtime.saveQuickSettingsProfile(
+          config: _configuration(profile),
+          appsMode: _settings.routingMode.name,
+          packages: _settings.apps.map((app) => app.id).toList(),
+        );
+      } catch (_) {
+        _log(
+          'Could not prepare the selected profile for Quick Settings.',
+          level: 'warning',
+        );
+      }
+    }
   }
 
   Future<void> _clearQuickSettingsProfile() async {

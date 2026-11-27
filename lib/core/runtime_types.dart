@@ -115,7 +115,12 @@ abstract interface class ProtectionRuntime {
   Future<void> openProtectionSettings();
 }
 
-/// A native Quick Settings tile can reconnect the last successful profile.
+/// A native Quick Settings tile can connect a stored profile without the UI.
 abstract interface class QuickSettingsRuntime {
+  Future<void> saveQuickSettingsProfile({
+    required String config,
+    required String appsMode,
+    required List<String> packages,
+  });
   Future<void> clearQuickSettingsProfile();
 }

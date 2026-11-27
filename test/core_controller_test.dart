@@ -63,6 +63,24 @@ class _DelayedRuntime extends _Runtime {
   }
 }
 
+class _TileRuntime extends _Runtime implements QuickSettingsRuntime {
+  Map<String, dynamic>? tileConfig;
+
+  @override
+  Future<void> saveQuickSettingsProfile({
+    required String config,
+    required String appsMode,
+    required List<String> packages,
+  }) async {
+    tileConfig = jsonDecode(config) as Map<String, dynamic>;
+  }
+
+  @override
+  Future<void> clearQuickSettingsProfile() async {
+    tileConfig = null;
+  }
+}
+
 class _ReplacingRuntime extends _Runtime implements ActiveTunnelSwitchRuntime {
   int replacements = 0;
 
@@ -100,6 +118,24 @@ void main() {
     () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null),
   );
+
+  test('Quick Settings can start the selected profile after edits', () async {
+    final runtime = _TileRuntime();
+    final controller = VpnController(runtime: runtime);
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    await controller.importProfiles(
+      'trojan://pass@first.example.com:443\n'
+      'trojan://pass@second.example.com:443',
+    );
+    expect(runtime.tileConfig!['outbounds'][0]['server'], 'first.example.com');
+    final next = controller.profiles.last;
+    await controller.selectProfile(next.id);
+    expect(runtime.tileConfig!['outbounds'][0]['server'], 'second.example.com');
+    await controller.updateSettings(const VpnSettings(mtu: 1400));
+    expect(runtime.tileConfig!['inbounds'][0]['mtu'], 1400);
+    expect(runtime.starts, 0);
+  });
 
   test('corrupt stored credentials are preserved and writes blocked', () async {
     secure['raah.profiles.v1'] = 'corrupted-data';

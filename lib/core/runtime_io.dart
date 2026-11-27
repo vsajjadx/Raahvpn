@@ -58,6 +58,19 @@ class AndroidVpnRuntime
   }
 
   @override
+  Future<void> saveQuickSettingsProfile({
+    required String config,
+    required String appsMode,
+    required List<String> packages,
+  }) async {
+    await _control.invokeMethod<bool>('saveQuickSettingsProfile', {
+      'config': config,
+      'appsMode': appsMode,
+      'packages': packages,
+    });
+  }
+
+  @override
   Future<void> clearQuickSettingsProfile() async {
     try {
       final cleared = await _control.invokeMethod<bool>(
