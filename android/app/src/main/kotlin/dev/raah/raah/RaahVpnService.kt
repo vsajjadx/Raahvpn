@@ -64,6 +64,7 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private set
     private var startupTimeout: Runnable? = null
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val networkDns = PhysicalDnsTransport { connectivity.physicalNetwork() }
     @Volatile private var server: CommandServer? = null
     @Volatile private var tunnel: ParcelFileDescriptor? = null
     @Volatile private var request: VpnRuntime.Request? = null
@@ -406,15 +407,7 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun updateDefaultInterface(exclude: Network? = null) {
-        val physical = connectivity.allNetworks.filter { network ->
-            val capabilities = connectivity.getNetworkCapabilities(network)
-            network != exclude && capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true &&
-                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        }
-        val active = connectivity.activeNetwork
-        val preferred = physical.firstOrNull { it == active } ?: physical.firstOrNull {
-            connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-        } ?: physical.firstOrNull()
+        val preferred = connectivity.physicalNetwork(exclude)
         val properties = preferred?.let { connectivity.getLinkProperties(it) }
         val name = properties?.interfaceName
         val netInterface = runCatching { name?.let { NetworkInterface.getByName(it) } }.getOrNull()
@@ -480,7 +473,7 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         return owner
     }
 
-    override fun localDNSTransport(): LocalDNSTransport? = null
+    override fun localDNSTransport(): LocalDNSTransport = networkDns
     override fun underNetworkExtension(): Boolean = false
     override fun includeAllNetworks(): Boolean = false
     override fun readWIFIState(): WIFIState? = null

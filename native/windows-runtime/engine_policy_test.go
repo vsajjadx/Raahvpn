@@ -33,6 +33,35 @@ func TestDirectRoutingAllowsBootstrapButRejectsDirectTraffic(t *testing.T) {
 	}
 }
 
+func TestNetworkDNSCanResolveServerNamesOnly(t *testing.T) {
+	dns := map[string]any{
+		"final": "app-dns",
+		"servers": []any{
+			map[string]any{"tag": "app-dns", "type": "https", "detour": "vpn"},
+			map[string]any{"tag": "raah-server-dns", "type": "local"},
+		},
+	}
+	config := map[string]any{
+		"outbounds": []any{map[string]any{"tag": "vpn", "type": "vless", "domain_resolver": "raah-server-dns"}},
+		"dns":       dns,
+		"route":     map[string]any{"final": "vpn"},
+	}
+	if directRouting(config) {
+		t.Fatal("server-name DNS blocked")
+	}
+	dns["rules"] = []any{map[string]any{"type": "logical", "rules": []any{
+		map[string]any{"server": "raah-server-dns"},
+	}}}
+	if !directRouting(config) {
+		t.Fatal("network DNS accepted for application queries")
+	}
+	delete(dns, "rules")
+	dns["final"] = "raah-server-dns"
+	if !directRouting(config) {
+		t.Fatal("network DNS accepted as default DNS")
+	}
+}
+
 func TestSelectorCannotChooseDirectWhileProtected(t *testing.T) {
 	config := map[string]any{"outbounds": []any{map[string]any{"type": "direct", "tag": "bypass"}, map[string]any{"type": "selector", "tag": "select", "outbounds": []any{"proxy", "bypass"}}}, "route": map[string]any{"final": "select"}}
 	if !directRouting(config) {

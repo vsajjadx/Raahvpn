@@ -320,6 +320,26 @@ void main() {
       expect(servers[1]['server'], '1.1.1.1');
       expect((c['route'] as Map)['default_domain_resolver'], 'raah-bootstrap');
     });
+    test('named VLESS servers can use network DNS while app DNS stays in the tunnel', () {
+      for (final platform in ['android', 'windows']) {
+        final c = ConfigBuilder.build(
+          vless(),
+          const VpnSettings(),
+          platform: platform,
+        );
+        final nodes = c['outbounds'] as List;
+        final dns = c['dns'] as Map;
+        expect(nodes.first['domain_resolver'], 'raah-server-dns');
+        expect(dns['final'], 'raah-dns');
+        final servers = dns['servers'] as List;
+        expect(
+          servers.singleWhere((server) => server['tag'] == 'raah-server-dns'),
+          {'tag': 'raah-server-dns', 'type': 'local'},
+        );
+        expect(servers.first['detour'], 'proxy');
+      }
+    });
+
     test('include mode bypasses only nonmatching Windows processes', () {
       final c = ConfigBuilder.build(
         vless(),

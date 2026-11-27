@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'models.dart';
 
 class ConfigBuilder {
+  static const _serverDns = 'raah-server-dns';
   static Map<String, dynamic> build(
     VpnProfile profile,
     VpnSettings settings, {
@@ -173,8 +174,27 @@ class ConfigBuilder {
         'Use imported DNS tags that do not start with raah-.',
       );
     }
-    // Resolve the proxy hostname without a dependency cycle, over encrypted DNS
-    // on HTTPS port 443. The resolver for application traffic travels through VPN.
+    if (dnsMap['final'] == _serverDns ||
+        _usesServerDns(dnsMap['rules']) ||
+        _usesServerDns(route['rules'])) {
+      throw const FormatException(
+        'Network DNS is reserved for VPN server names.',
+      );
+    }
+    var usesNetworkDns = false;
+    for (final node in outbounds) {
+      final server = node['server'];
+      if (node['type'] == 'vless' &&
+          server is String &&
+          !server.contains(':') &&
+          !RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(server) &&
+          !node.containsKey('domain_resolver')) {
+        node['domain_resolver'] = _serverDns;
+        usesNetworkDns = true;
+      }
+    }
+    // Preserve encrypted bootstrap for other outbounds and named DNS endpoints.
+    // Application DNS uses the selected VPN outbound.
     servers.add({
       'type': 'https',
       'tag': 'raah-bootstrap',
@@ -185,6 +205,10 @@ class ConfigBuilder {
       // DNS transports dial directly when detour is omitted. sing-box 1.14
       // rejects a detour to an otherwise unconfigured direct outbound at start.
     });
+    if (usesNetworkDns) {
+      servers.add({'tag': _serverDns, 'type': 'local'});
+    }
+
     if (dns == null ||
         dns['servers'] == null ||
         ((dns)['servers'] as List).isEmpty) {
@@ -235,6 +259,13 @@ class ConfigBuilder {
     config['route'] = route;
     config['log'] = {'level': 'warn', 'timestamp': true};
     return config;
+  }
+
+  static bool _usesServerDns(Object? value) {
+    if (value is Map) {
+      return value['server'] == _serverDns || value.values.any(_usesServerDns);
+    }
+    return value is List && value.any(_usesServerDns);
   }
 
   static Uri _dnsUri(VpnSettings settings) {

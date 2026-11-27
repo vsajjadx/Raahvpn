@@ -30,15 +30,8 @@ import android.content.Context
 /** A short-lived core has its own physical interface snapshot; never installs a TUN. */
 class ProbePlatform(context: Context) : PlatformInterface, CommandServerHandler {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
-    private val physical = connectivity.allNetworks.filter { network ->
-        val caps = connectivity.getNetworkCapabilities(network)
-        caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    }.let { networks ->
-        networks.firstOrNull { it == connectivity.activeNetwork }
-            ?: networks.firstOrNull { connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true }
-            ?: networks.firstOrNull() ?: error("No physical network")
-    }
+    private val physical = connectivity.physicalNetwork() ?: error("No physical network")
+    private val networkDns = PhysicalDnsTransport { physical }
 
     override fun openTun(options: TunOptions): Int = error("A latency test cannot create a VPN")
     override fun usePlatformAutoDetectInterfaceControl() = true
@@ -95,7 +88,7 @@ class ProbePlatform(context: Context) : PlatformInterface, CommandServerHandler 
         }
     }
 
-    override fun localDNSTransport(): LocalDNSTransport? = null
+    override fun localDNSTransport(): LocalDNSTransport = networkDns
     override fun underNetworkExtension(): Boolean = false
     override fun includeAllNetworks(): Boolean = false
     override fun readWIFIState(): WIFIState? = null

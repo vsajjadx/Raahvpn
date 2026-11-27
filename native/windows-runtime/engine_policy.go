@@ -68,10 +68,14 @@ func directRouting(config map[string]any) bool {
 	if target, ok := route["final"].(string); ok && targetsDirect(target) {
 		return true
 	}
+	const serverDNS = "raah-server-dns"
 	var scans func(any) bool
 	scans = func(value any) bool {
 		switch v := value.(type) {
 		case map[string]any:
+			if v["server"] == serverDNS {
+				return true
+			}
 			if target, ok := v["outbound"].(string); ok && targetsDirect(target) {
 				return true
 			}
@@ -89,17 +93,28 @@ func directRouting(config map[string]any) bool {
 		}
 		return false
 	}
-	if scans(route["rules"]) {
+	if route["default_domain_resolver"] == serverDNS || scans(route["default_domain_resolver"]) || scans(route["rules"]) {
 		return true
 	}
 	dns, _ := config["dns"].(map[string]any)
+	finalDNS, _ := dns["final"].(string)
+	if finalDNS == serverDNS || scans(dns["rules"]) {
+		return true
+	}
 	if values, ok := dns["servers"].([]any); ok {
-		for _, value := range values {
+		for index, value := range values {
 			server, ok := value.(map[string]any)
 			if !ok {
 				continue
 			}
 			kind, _ := server["type"].(string)
+			if server["tag"] == serverDNS {
+				// This resolver is for dialing an outbound, never for application DNS.
+				if kind != "local" || len(server) != 2 || (index == 0 && finalDNS == "") {
+					return true
+				}
+				continue
+			}
 			if kind == "hosts" || kind == "fakeip" {
 				continue
 			}
