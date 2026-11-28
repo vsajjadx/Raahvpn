@@ -19,6 +19,7 @@ import 'ui/details.dart';
 import 'ui/profile_storage.dart';
 import 'ui/library_page_controls.dart';
 import 'ui/share_entry.dart';
+import 'ui/server_picker.dart';
 import 'ui/subscriptions.dart';
 import 'ui/latency_badge.dart';
 import 'ui/widgets.dart';
@@ -629,77 +630,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
   Future<void> chooseServer() async {
     final selected = await showDialog<String>(
       context: context,
-      builder: (context) => AnimatedBuilder(
-        animation: vpn,
-        builder: (context, _) {
-          final profiles = vpn.profiles;
-          final chosen = vpn.selectedProfile?.id;
-          final maxHeight = MediaQuery.sizeOf(context).height * 0.45;
-          return SimpleDialog(
-            title: Row(
-              children: [
-                const Expanded(child: Text('Choose server')),
-                IconButton(
-                  tooltip: 'Test all',
-                  onPressed: vpn.testingAllLatency
-                      ? null
-                      : () => unawaited(vpn.testAllLatencies()),
-                  icon: const Icon(Icons.speed_rounded),
-                ),
-              ],
-            ),
-            insetPadding: const EdgeInsets.all(12),
-            children: [
-              SizedBox(
-                width: 420,
-                height: (profiles.length * 50.0).clamp(0.0, maxHeight),
-                child: ListView.builder(
-                  padding: EdgeInsets.zero,
-                  itemCount: profiles.length,
-                  itemBuilder: (context, index) {
-                    final profile = profiles[index];
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 2,
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: TextButton.icon(
-                              onPressed: () =>
-                                  Navigator.pop(context, profile.id),
-                              icon: Icon(
-                                profile.id == chosen
-                                    ? Icons.check_rounded
-                                    : Icons.dns_outlined,
-                                size: 18,
-                              ),
-                              label: Align(
-                                alignment: Alignment.centerLeft,
-                                child: Text(
-                                  profile.name,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ),
-                          ),
-                          LatencyBadge(
-                            result: vpn.profileLatency(profile.id),
-                            onTest: () =>
-                                unawaited(vpn.testProfileLatency(profile.id)),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ],
-          );
-        },
-      ),
+      builder: (_) => ServerPickerDialog(vpn: vpn),
     );
     if (mounted && selected != null && !vpn.busy) {
       await act(() => vpn.selectProfile(selected));

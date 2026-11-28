@@ -29,7 +29,7 @@ class _ShareEntryDialog extends StatefulWidget {
 class _ShareEntryDialogState extends State<_ShareEntryDialog> {
   late final _contents = widget.entry.fileContents;
   late final _bytes = Uint8List.fromList(utf8.encode(_contents));
-  late final _link = widget.entry.link;
+  late final _shareText = widget.entry.shareText;
   List<Int8List>? _qr;
   String? _message;
   bool _error = false;
@@ -46,10 +46,16 @@ class _ShareEntryDialogState extends State<_ShareEntryDialog> {
 
   Future<void> _copy() async {
     try {
-      await Clipboard.setData(ClipboardData(text: _link));
-      if (mounted) _setMessage('Link copied.');
+      await Clipboard.setData(ClipboardData(text: _shareText));
+      if (mounted) {
+        _setMessage(
+          widget.entry.directLink == null
+              ? 'Configuration copied.'
+              : 'Link copied.',
+        );
+      }
     } catch (_) {
-      if (mounted) _setMessage('Could not copy the link.', error: true);
+      if (mounted) _setMessage('Could not copy the entry.', error: true);
     }
   }
 
@@ -90,10 +96,10 @@ class _ShareEntryDialogState extends State<_ShareEntryDialog> {
       return;
     }
     try {
-      final qr = _qr ?? encodeShareQr(_link);
+      final qr = _qr ?? encodeShareQr(_shareText);
       if (qr == null) {
         _setMessage(
-          'This entry is too large for a QR code. Save its file or copy its link.',
+          'This entry is too large for a QR code. Save or copy the entry.',
         );
         return;
       }
@@ -132,10 +138,11 @@ class _ShareEntryDialogState extends State<_ShareEntryDialog> {
               icon: Icons.key_outlined,
             ),
             const SizedBox(height: 14),
-            const Text(
-              'To use it on another device, open Raah and choose Import profile to paste the link, select the file, or scan the QR code.',
-              style: TextStyle(color: muted, fontSize: 12),
-            ),
+            if (widget.entry.directLink case final link?)
+              SelectableText(
+                link,
+                style: const TextStyle(color: muted, fontSize: 12),
+              ),
             if (!_canExport) ...[
               const SizedBox(height: 14),
               const Notice(
@@ -187,7 +194,11 @@ class _ShareEntryDialogState extends State<_ShareEntryDialog> {
         OutlinedButton.icon(
           onPressed: _canExport && !_saving ? _copy : null,
           icon: const Icon(Icons.link_rounded, size: 17),
-          label: const Text('Copy link'),
+          label: Text(
+            widget.entry.directLink == null
+                ? 'Copy configuration'
+                : 'Copy link',
+          ),
         ),
         FilledButton.icon(
           onPressed: _canExport && !_saving ? _save : null,

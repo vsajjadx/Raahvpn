@@ -62,6 +62,7 @@ public final class ProbeSocketJvmCheck {
         }
         testAlternativeTarget("RD-HTTPS-CLOSED");
         testAlternativeTarget("RD-OUTBOUND-HEADER");
+        testAlternativeTarget("RD-TEST-TIMEOUT");
         testNonRetryableErrors();
         System.out.println("PASS: bind before protection, loopback roundtrip, rejected protection stops, safe stages and HTTP statuses");
     }
@@ -109,7 +110,7 @@ public final class ProbeSocketJvmCheck {
     }
 
     private static void testNonRetryableErrors() throws Exception {
-        for(String code:new String[]{"RD-OUTBOUND-REFUSED","RD-HTTPS-CERTIFICATE","RD-OUTBOUND-PIN","RD-TEST-TIMEOUT"}) {
+        for(String code:new String[]{"RD-OUTBOUND-REFUSED","RD-HTTPS-CERTIFICATE","RD-OUTBOUND-PIN"}) {
             java.util.concurrent.atomic.AtomicInteger attempts=new java.util.concurrent.atomic.AtomicInteger();
             try {
                 ProbeTargets.INSTANCE.measure(url -> {attempts.incrementAndGet();throw ProbeErrors.INSTANCE.coreCode(code);});

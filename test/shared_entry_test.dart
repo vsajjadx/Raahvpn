@@ -41,6 +41,38 @@ void main() {
     expect(json.keys, unorderedEquals(['raah_share', 'name', 'subscription']));
   });
 
+  test(
+    'direct sharing preserves source URLs and uses JSON for legacy profiles',
+    () {
+      const text = 'trojan://p%40ss@vpn.example:443#Office%20Server';
+      final profile = ProfileImporter.parse(text).single
+          .copyWith(name: 'Renamed');
+      expect(SharedEntry.profile(profile).shareText, text);
+      final roundTrip = ProfileImporter.parse(
+        SharedEntry.profile(profile).fileContents,
+      ).single;
+      expect(SharedEntry.profile(roundTrip).shareText, text);
+      final edited = ProfileImporter.validateConfig(
+        profile.exportConfig().replaceFirst('vpn.example', 'new.example'),
+        original: profile,
+      );
+      expect(SharedEntry.profile(edited).directLink, isNull);
+      expect(jsonDecode(SharedEntry.profile(edited).shareText), edited.config);
+
+      const original =
+          'https://provider.example/access?token=abc%2fb#My%20Plan';
+      final entry = SharedEntry.subscription(
+        const VpnSubscription(
+          id: 'provider',
+          name: 'My Plan',
+          url: 'https://provider.example/access?token=abc%2Fb',
+          sourceUrl: original,
+        ),
+      );
+      expect(entry.shareText, original);
+    },
+  );
+
   test('malformed Raah links and unsupported versions fail safely', () {
     expect(
       () => SharedEntry.tryParse('raah://share/v1/@@'),

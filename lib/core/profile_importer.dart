@@ -55,7 +55,10 @@ class ProfileImporter {
       if (config == null) {
         throw const FormatException('This Raah share contains a subscription.');
       }
-      yield _raw(config, name: name ?? shared.name);
+      yield _raw(
+        config,
+        name: name ?? shared.name,
+      ).copyWith(sourceLink: shared.originalLink);
       return;
     }
     if (text.length > 2 * 1024 * 1024) {
@@ -259,6 +262,9 @@ class ProfileImporter {
       port: value.port,
       config: value.config,
       importedAt: original.importedAt,
+      sourceLink: jsonEncode(value.config) == jsonEncode(original.config)
+          ? original.sourceLink
+          : null,
     );
   }
 
@@ -453,7 +459,37 @@ class ProfileImporter {
     );
   }
 
+  /// Return a saved URL only if it still represents the effective settings.
+  static String? originalLinkFor(VpnProfile profile) {
+    final source = profile.sourceLink;
+    if (source == null ||
+        !source.contains('://') ||
+        source.startsWith('raah://') ||
+        RegExp(r'[\r\n]').hasMatch(source)) {
+      return null;
+    }
+    try {
+      final restored = _decodeLink(source);
+      if (jsonEncode(restored.config) == jsonEncode(profile.config)) {
+        return source;
+      }
+    } on FormatException {
+      // The effective configuration can still be shared as JSON.
+    }
+    return null;
+  }
+
   static VpnProfile _link(
+    String text, {
+    String? name,
+    ImportOptions options = const ImportOptions(),
+  }) => _decodeLink(
+    text,
+    name: name,
+    options: options,
+  ).copyWith(sourceLink: text);
+
+  static VpnProfile _decodeLink(
     String text, {
     String? name,
     ImportOptions options = const ImportOptions(),

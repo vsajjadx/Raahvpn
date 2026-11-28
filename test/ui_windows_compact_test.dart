@@ -225,6 +225,89 @@ void main() {
       controller.dispose();
     },
   );
+
+  testWidgets(
+    'picker groups subscriptions and exposes direct share and deletion',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final controller = VpnController(
+        runtime: _TestTunnel(),
+        publicIpProbe: () async => null,
+        subscriptionFetcher: (url) async => SubscriptionResponse(
+          url.endsWith('/alpha')
+              ? 'trojan://fixture@alpha.example:443#Alpha%20Node'
+              : 'trojan://fixture@beta.example:443#Beta%20Node',
+        ),
+        latencyProbe: (_) async => const LatencyResult(
+          state: 'failed',
+          message: 'The VPN server refused the connection.',
+        ),
+      );
+      await controller.initialize();
+      const providerUrl = 'https://provider.example/alpha#Original';
+      await controller.addSubscription(name: 'First plan', url: providerUrl);
+      await controller.addSubscription(
+        name: 'Second plan',
+        url: 'https://provider.example/beta',
+      );
+      await controller.importProfiles(
+        'trojan://fixture@local.example:443#Local',
+      );
+      await tester.pumpWidget(RaahApp(controller: controller));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Choose server').hitTestable());
+      await tester.pumpAndSettle();
+
+      final first = find.text('First plan');
+      final second = find.text('Second plan');
+      expect(
+        tester.getCenter(first).dy,
+        lessThan(tester.getCenter(find.text('Alpha Node').last).dy),
+      );
+      expect(
+        tester.getCenter(second).dy,
+        lessThan(tester.getCenter(find.text('Beta Node')).dy),
+      );
+      expect(find.text('Standalone profiles'), findsOneWidget);
+      await tester.tap(find.byTooltip('Subscription actions for First plan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Share'));
+      await tester.pumpAndSettle();
+      expect(find.text(providerUrl, findRichText: true), findsOneWidget);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Test').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Failed'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('The VPN server refused the connection.'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('Profile actions for Alpha Node'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+      expect(controller.subscriptions.first.profileIds, isEmpty);
+      await tester.tap(find.byTooltip('Subscription actions for First plan'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+      expect(controller.subscriptions.single.name, 'Second plan');
+      expect(find.text('Choose server'), findsWidgets);
+      await tester.pumpWidget(const SizedBox());
+      controller.dispose();
+    },
+  );
 }
 
 class _TestTunnel extends PreviewVpnRuntime {

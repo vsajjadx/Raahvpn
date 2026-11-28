@@ -420,7 +420,9 @@ class _SubscriptionDialogState extends State<_SubscriptionDialog> {
   void initState() {
     super.initState();
     _name = TextEditingController(text: widget.subscription?.name ?? '');
-    _url = TextEditingController(text: widget.subscription?.url ?? '');
+    _url = TextEditingController(
+      text: widget.subscription?.sourceUrl ?? widget.subscription?.url ?? '',
+    );
   }
 
   @override

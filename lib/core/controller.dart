@@ -994,7 +994,7 @@ class VpnController extends ChangeNotifier {
     }
     return (
       name: label?.isNotEmpty == true ? label! : subscriptionDisplayName(uri),
-      url: validateSubscriptionUrl(text.trim()).toString(),
+      url: text.trim(),
     );
   }
 
@@ -1087,11 +1087,15 @@ class VpnController extends ChangeNotifier {
                   skipped++;
                   continue;
                 }
-                final entry = _newSubscription(subscription.name, url).copyWith(
-                  lastUpdated: DateTime.now().toUtc(),
-                  profileIds: parsed.profiles.map((p) => p.id).toList(),
-                  usage: response.usage,
-                );
+                final entry =
+                    _newSubscription(
+                      subscription.name,
+                      subscription.url,
+                    ).copyWith(
+                      lastUpdated: DateTime.now().toUtc(),
+                      profileIds: parsed.profiles.map((p) => p.id).toList(),
+                      usage: response.usage,
+                    );
                 library.profiles.addAll(parsed.profiles);
                 library.subscriptions.add(entry);
                 changed = true;
@@ -1180,12 +1184,29 @@ class VpnController extends ChangeNotifier {
   }
 
   Future<void> deleteProfile(String id) async {
-    _assertEditable();
+    _assertEditable(allowConnected: true);
+    if (_status.isConnected && connectionProfile?.id == id) {
+      throw const FormatException(
+        'Disconnect before deleting the active profile.',
+      );
+    }
     await _editVault(() async {
       final updated = _profiles.where((p) => p.id != id).toList();
       if (updated.length == _profiles.length) return;
       await _clearQuickSettingsProfile();
-      await _saveProfiles(updated);
+      final subscriptions = _subscriptions
+          .map(
+            (s) => s.profileIds.contains(id)
+                ? s.copyWith(
+                    profileIds: s.profileIds
+                        .where((member) => member != id)
+                        .toList(),
+                  )
+                : s,
+          )
+          .toList();
+      await _saveVault(updated, subscriptions);
+      _subscriptions = subscriptions;
       _profiles = updated;
       if (_selectedId == id) {
         _selectedId = updated.firstOrNull?.id;
@@ -1671,7 +1692,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.44',
+    'appVersion': '0.3.45',
     'platform': preview
         ? 'browser'
         : desktopHost
@@ -1748,14 +1769,14 @@ class VpnController extends ChangeNotifier {
   }) async {
     _assertEditable(allowConnected: true);
     _validateSubscription(name, url);
-    url = validateSubscriptionUrl(url.trim()).toString();
+    final normalizedUrl = validateSubscriptionUrl(url).toString();
     if (_subscriptions.length >= maxLibrarySubscriptions) {
       throw const FormatException(
         'You can save up to $maxLibrarySubscriptions subscriptions.',
       );
     }
     if (_subscriptions.any(
-      (v) => validateSubscriptionUrl(v.url).toString() == url.trim(),
+      (v) => validateSubscriptionUrl(v.url).toString() == normalizedUrl,
     )) {
       throw const FormatException('This subscription is already saved.');
     }
@@ -1766,7 +1787,8 @@ class VpnController extends ChangeNotifier {
     // Use a literal: JavaScript bit shifts truncate 1 << 32 to zero.
     id: 's${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}${Random.secure().nextInt(0x100000000).toRadixString(36)}',
     name: name.trim(),
-    url: url,
+    url: validateSubscriptionUrl(url).toString(),
+    sourceUrl: url.trim(),
   );
 
   void _validateSubscription(String name, String url) {
@@ -1790,16 +1812,21 @@ class VpnController extends ChangeNotifier {
   }) async {
     _assertEditable();
     _validateSubscription(name, url);
-    url = validateSubscriptionUrl(url.trim()).toString();
+    final normalizedUrl = validateSubscriptionUrl(url).toString();
     final old = _subscriptions.where((v) => v.id == id).firstOrNull;
     if (old == null) throw const FormatException('Subscription not found.');
     if (_subscriptions.any(
       (v) =>
-          v.id != id && validateSubscriptionUrl(v.url).toString() == url.trim(),
+          v.id != id &&
+          validateSubscriptionUrl(v.url).toString() == normalizedUrl,
     )) {
       throw const FormatException('This URL is already saved.');
     }
-    final next = old.copyWith(name: name.trim(), url: url.trim());
+    final next = old.copyWith(
+      name: name.trim(),
+      url: normalizedUrl,
+      sourceUrl: url.trim(),
+    );
     if (old.url != next.url) {
       await _replaceSubscription(next);
       return;
@@ -1996,9 +2023,13 @@ class VpnController extends ChangeNotifier {
         if (match != null) {
           final old = match.$1;
           available.remove(old.id);
-          replacements[i] = old.name == p.name
+          replacements[i] = old.name == p.name && old.sourceLink == p.sourceLink
               ? old
-              : old.copyWith(name: p.name);
+              : old.copyWith(
+                  name: p.name,
+                  sourceLink: p.sourceLink,
+                  clearSourceLink: p.sourceLink == null,
+                );
         }
       }
     }
@@ -2028,15 +2059,25 @@ class VpnController extends ChangeNotifier {
     String id, {
     bool removeProfiles = true,
   }) async {
-    _assertEditable();
+    _assertEditable(allowConnected: true);
     final subscription = _subscriptions.where((v) => v.id == id).firstOrNull;
     if (subscription == null) return;
+    final subscriptions = _subscriptions.where((v) => v.id != id).toList();
+    final retainedIds = {
+      for (final other in subscriptions) ...other.profileIds,
+    };
+    final removed = removeProfiles
+        ? subscription.profileIds
+              .where((id) => !retainedIds.contains(id))
+              .toSet()
+        : <String>{};
+    if (_status.isConnected && removed.contains(connectionProfile?.id)) {
+      throw const FormatException(
+        'Disconnect before deleting the active profile.',
+      );
+    }
     await _editVault(() async {
-      final removed = subscription.profileIds.toSet();
-      final profiles = removeProfiles
-          ? _profiles.where((p) => !removed.contains(p.id)).toList()
-          : _profiles;
-      final subscriptions = _subscriptions.where((v) => v.id != id).toList();
+      final profiles = _profiles.where((p) => !removed.contains(p.id)).toList();
       if (profiles.length != _profiles.length) {
         await _clearQuickSettingsProfile();
       }

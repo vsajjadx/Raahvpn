@@ -1,17 +1,39 @@
 import 'dart:convert';
 
 import 'models.dart';
+import 'profile_importer.dart';
+import 'subscription_fetcher.dart';
 import 'subscriptions.dart';
 
 /// A portable entry contains only the name and the data needed to import it.
 class SharedEntry {
-  const SharedEntry._(this.name, {this.profileConfig, this.subscriptionUrl});
+  const SharedEntry._(
+    this.name, {
+    this.profileConfig,
+    this.subscriptionUrl,
+    this.originalLink,
+  });
 
-  factory SharedEntry.profile(VpnProfile profile) =>
-      SharedEntry._(profile.name, profileConfig: profile.config);
+  factory SharedEntry.profile(VpnProfile profile) => SharedEntry._(
+    profile.name,
+    profileConfig: profile.config,
+    originalLink: ProfileImporter.originalLinkFor(profile),
+  );
 
-  factory SharedEntry.subscription(VpnSubscription subscription) =>
-      SharedEntry._(subscription.name, subscriptionUrl: subscription.url);
+  factory SharedEntry.subscription(VpnSubscription subscription) {
+    var url = subscription.url;
+    final original = subscription.sourceUrl;
+    if (original != null) {
+      try {
+        if (validateSubscriptionUrl(original) == validateSubscriptionUrl(url)) {
+          url = original;
+        }
+      } on FormatException {
+        // Use the stored subscription URL if the source metadata is invalid.
+      }
+    }
+    return SharedEntry._(subscription.name, subscriptionUrl: url);
+  }
 
   static const maxFileBytes = 1024 * 1024;
   static const _maxLinkPayload = ((maxFileBytes + 2) ~/ 3) * 4;
@@ -21,6 +43,9 @@ class SharedEntry {
   final String name;
   final Map<String, dynamic>? profileConfig;
   final String? subscriptionUrl;
+  final String? originalLink;
+  String? get directLink => subscriptionUrl ?? originalLink;
+  String get shareText => directLink ?? jsonEncode(profileConfig);
 
   String get fileName =>
       subscriptionUrl == null ? 'raah-profile.json' : 'raah-subscription.json';
@@ -29,6 +54,7 @@ class SharedEntry {
     'raah_share': 1,
     'name': name,
     if (profileConfig != null) 'profile': profileConfig,
+    if (originalLink != null) 'sourceLink': originalLink,
     if (subscriptionUrl != null) 'subscription': subscriptionUrl,
   };
 
@@ -81,7 +107,13 @@ class SharedEntry {
     final profile = value['profile'];
     final subscription = value['subscription'];
     if (profile is Map<String, dynamic> && subscription == null) {
-      return SharedEntry._(name, profileConfig: profile);
+      return SharedEntry._(
+        name,
+        profileConfig: profile,
+        originalLink: value['sourceLink'] is String
+            ? value['sourceLink'] as String
+            : null,
+      );
     }
     if (profile == null && subscription is String && subscription.isNotEmpty) {
       return SharedEntry._(name, subscriptionUrl: subscription);

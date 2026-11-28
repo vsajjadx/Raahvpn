@@ -108,6 +108,7 @@ class VpnProfile {
     required this.port,
     required Map<String, dynamic> config,
     required this.importedAt,
+    this.sourceLink,
   }) : config = Map<String, dynamic>.unmodifiable(config);
   final String id;
   final String name;
@@ -116,11 +117,16 @@ class VpnProfile {
   final int port;
   final Map<String, dynamic> config;
   final DateTime importedAt;
+  final String? sourceLink;
   bool get advanced =>
       config.containsKey('dns') ||
       config.containsKey('route') ||
       config.containsKey('inbounds');
-  VpnProfile copyWith({String? name}) => VpnProfile(
+  VpnProfile copyWith({
+    String? name,
+    String? sourceLink,
+    bool clearSourceLink = false,
+  }) => VpnProfile(
     id: id,
     name: name ?? this.name,
     protocol: protocol,
@@ -128,6 +134,7 @@ class VpnProfile {
     port: port,
     config: config,
     importedAt: importedAt,
+    sourceLink: clearSourceLink ? null : sourceLink ?? this.sourceLink,
   );
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -136,6 +143,7 @@ class VpnProfile {
     'server': server,
     'port': port,
     'config': config,
+    if (sourceLink != null) 'sourceLink': sourceLink,
     'importedAt': importedAt.toIso8601String(),
   };
   factory VpnProfile.fromJson(Map<String, dynamic> json) => VpnProfile(
@@ -146,6 +154,7 @@ class VpnProfile {
     port: json['port'] as int,
     config: Map<String, dynamic>.from(json['config'] as Map),
     importedAt: DateTime.parse(json['importedAt'] as String),
+    sourceLink: json['sourceLink'] as String?,
   );
   String exportConfig() => const JsonEncoder.withIndent('  ').convert(config);
 }

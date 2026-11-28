@@ -95,7 +95,7 @@ internal object ProbeTargets {
             return attempt.run(PRIMARY)
         } catch (failure: ProbeFailure) {
             // A fresh connection can recover an interrupted TCP header exchange.
-            val retry = failure.code == "RD-OUTBOUND-HEADER" ||
+            val retry = failure.code == "RD-OUTBOUND-HEADER" || failure.code == "RD-TEST-TIMEOUT" ||
                 (failure.code.startsWith("RD-HTTPS-") && failure.code != "RD-HTTPS-CERTIFICATE")
             if (!retry) throw failure
             return attempt.run(ALTERNATE)
