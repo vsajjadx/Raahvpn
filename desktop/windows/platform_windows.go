@@ -55,6 +55,12 @@ func openWebViewInstallerPage() {
 	_, _, _ = windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteW").Call(0, uintptr(unsafe.Pointer(operation)), uintptr(unsafe.Pointer(address)), 0, 0, 1)
 }
 
+func openTimeZoneSettings() error {
+	verb := windows.StringToUTF16Ptr("open")
+	page := windows.StringToUTF16Ptr("ms-settings:dateandtime")
+	return windows.ShellExecute(0, verb, page, nil, nil, windows.SW_SHOWNORMAL)
+}
+
 type openFileName struct {
 	Size             uint32
 	Owner            uintptr
@@ -94,6 +100,14 @@ func pickQRImage(owner uintptr) (*string, error) {
 }
 
 func pickFile(owner uintptr, titleText, filterText string) (*string, error) {
+	return fileDialog(owner, titleText, filterText, "")
+}
+
+func pickShareDestination(owner uintptr, fileName string) (*string, error) {
+	return fileDialog(owner, "Save Raah share file", "JSON files (*.json)\x00*.json\x00\x00", fileName)
+}
+
+func fileDialog(owner uintptr, titleText, filterText, fileName string) (*string, error) {
 	if !pickerMu.TryLock() {
 		return nil, errors.New("picker already open")
 	}
@@ -111,8 +125,15 @@ func pickFile(owner uintptr, titleText, filterText string) (*string, error) {
 		Owner: owner, Filter: &filter[0], FilterIndex: 1, File: &file[0], MaxFile: uint32(len(file)), Title: title,
 		Flags: 0x00080000 | 0x00001000 | 0x00000800 | 0x00000008, // Explorer, file/path exist, don't change CWD
 	}
+	function := "GetOpenFileNameW"
+	if fileName != "" {
+		copy(file, utf16.Encode([]rune(fileName)))
+		function = "GetSaveFileNameW"
+		options.Flags = 0x00080000 | 0x00000800 | 0x00000008 | 0x00000002 // Explorer, path exists, don't change CWD, confirm overwrite
+		options.DefaultExtension, _ = windows.UTF16PtrFromString("json")
+	}
 	options.Size = uint32(unsafe.Sizeof(options))
-	result, _, _ := comdlg32.NewProc("GetOpenFileNameW").Call(uintptr(unsafe.Pointer(&options)))
+	result, _, _ := comdlg32.NewProc(function).Call(uintptr(unsafe.Pointer(&options)))
 	if result == 0 {
 		code, _, _ := comdlg32.NewProc("CommDlgExtendedError").Call()
 		if code != 0 {

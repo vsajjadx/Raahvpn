@@ -17,11 +17,14 @@ func TestCaptionKeepsButtonsAndTitleWithinReservedStrip(t *testing.T) {
 			for _, button := range []struct {
 				r   captionRect
 				hit int32
-			}{{g.minimize, hitMinimize}, {g.maximize, hitMaximize}, {g.close, hitClose}} {
+			}{{g.minimize, hitMinimize}, {g.close, hitClose}} {
 				p := captionPoint{(button.r.left + button.r.right) / 2, (button.r.top + button.r.bottom) / 2}
 				if !g.caption.contains(p) || g.hit(p) != button.hit {
 					t.Fatalf("button hit mismatch at DPI %d", dpi)
 				}
+			}
+			if g.minimize.right != g.close.left || g.close.right != g.caption.right {
+				t.Fatal("expected two adjacent caption controls")
 			}
 			if g.hit(captionPoint{0, g.caption.top + 1}) != 0 || g.hit(captionPoint{g.close.right, client.top}) != 0 {
 				t.Fatal("caption captured native border/client content")
@@ -50,7 +53,7 @@ func TestCaptionPreservesResizeOnlyForRestoredWindows(t *testing.T) {
 			t.Fatalf("bad resize behavior for hit %d", hit)
 		}
 	}
-	for _, hit := range []int32{hitCaption, hitMinimize, hitMaximize, hitClose, 1} {
+	for _, hit := range []int32{hitCaption, hitMinimize, hitClose, 1} {
 		if nativeResizeHit(hit, false) {
 			t.Fatalf("non-border hit treated as resize: %d", hit)
 		}

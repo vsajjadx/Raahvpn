@@ -234,106 +234,135 @@ func (p *Protection) install(enabled bool, refreshOnly bool, connected bool) err
 		if err = ignoreExists(wfp.AddSublayer(h, &wfp.FWPM_SUBLAYER0{SubLayerKey: sublayerID, DisplayData: display("Raah VPN protection", "Application-owned inbound and outbound ALE rules"), Flags: 1, ProviderKey: &providerID, Weight: 0xfffe})); err != nil {
 			return err
 		}
-		appID, appErr := wfp.AppID(p.corePath)
-		if appErr != nil {
-			return appErr
-		}
-		defer wfp.Free(unsafe.Pointer(&appID))
-		system, systemErr := windows.GetSystemDirectory()
-		if systemErr != nil {
-			return systemErr
-		}
-		dhcpID, dhcpErr := wfp.AppID(filepath.Join(system, "svchost.exe"))
-		if dhcpErr != nil {
-			return dhcpErr
-		}
-		defer wfp.Free(unsafe.Pointer(&dhcpID))
-		for _, direction := range []string{"out", "in"} {
-			for _, family := range []string{"v4", "v6"} {
-				layer := wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V4
-				if family == "v6" {
-					layer = wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V6
-				}
-				if direction == "in" {
-					layer = wfp.LayerReceiveV4
-					if family == "v6" {
-						layer = wfp.LayerReceiveV6
-					}
-				}
-				suffix := "-" + direction + "-" + family
-				if err = addProtectionRule(h, "loopback"+suffix, layer, 15, true, []wfp.FWPM_FILTER_CONDITION0{{FieldKey: wfp.ConditionFlags, MatchType: wfp.FWP_MATCH_FLAGS_ALL_SET, ConditionValue: wfp.FWP_CONDITION_VALUE0{Type: wfp.FWP_UINT32, Value: 1}}}); err != nil {
-					return err
-				}
-				if err = addProtectionRule(h, "engine"+suffix, layer, 14, true, []wfp.FWPM_FILTER_CONDITION0{applicationCondition(appID)}); err != nil {
-					return err
-				}
-				if luid != 0 {
-					if err = addProtectionRule(h, "tunnel"+suffix, layer, 13, true, []wfp.FWPM_FILTER_CONDITION0{{FieldKey: wfp.ConditionLocalInterface, MatchType: wfp.FWP_MATCH_EQUAL, ConditionValue: wfp.FWP_CONDITION_VALUE0{Type: wfp.FWP_UINT64, Value: uintptr(unsafe.Pointer(&luid))}}}); err != nil {
-						return err
-					}
-				}
-				if err = addProtectionRule(h, "block"+suffix, layer, 0, false, nil); err != nil {
-					return err
-				}
-			}
-		}
-		ports := func(local, remote uintptr) []wfp.FWPM_FILTER_CONDITION0 {
-			return []wfp.FWPM_FILTER_CONDITION0{numberCondition(wfp.FWPM_CONDITION_IP_PROTOCOL, wfp.FWP_UINT8, 17), numberCondition(wfp.FWPM_CONDITION_IP_LOCAL_PORT, wfp.FWP_UINT16, local), numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_PORT, wfp.FWP_UINT16, remote), applicationCondition(dhcpID)}
-		}
-		dhcp4out := append(ports(68, 67), numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_ADDRESS, wfp.FWP_UINT32, 0xffffffff))
-		if err = addProtectionRule(h, "dhcp-out-v4", wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V4, 12, true, dhcp4out); err != nil {
+		rules := protectionRules{sublayer: sublayerID, provider: &providerID}
+		if err = rules.install(h, p.corePath, luid); err != nil {
 			return err
 		}
-		if err = addProtectionRule(h, "dhcp-in-v4", wfp.LayerReceiveV4, 12, true, ports(68, 67)); err != nil {
-			return err
-		}
-		for _, multicast := range []struct {
-			name    string
-			address *wfp.FWP_BYTE_ARRAY16
-		}{{"link", &dhcpV6Link}, {"site", &dhcpV6Site}} {
-			conditions := append(ports(546, 547), numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_ADDRESS, wfp.FWP_BYTE_ARRAY16_TYPE, uintptr(unsafe.Pointer(multicast.address))))
-			if err = addProtectionRule(h, "dhcp-out-v6-"+multicast.name, wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V6, 12, true, conditions); err != nil {
-				return err
-			}
-		}
-		if err = addProtectionRule(h, "dhcp-in-v6-link", wfp.LayerReceiveV6, 12, true, append(ports(546, 547), ipv6PrefixCondition(&linkLocalV6))); err != nil {
-			return err
-		}
-		icmp := func(message uintptr) []wfp.FWPM_FILTER_CONDITION0 {
-			return []wfp.FWPM_FILTER_CONDITION0{numberCondition(wfp.FWPM_CONDITION_IP_PROTOCOL, wfp.FWP_UINT8, 58), numberCondition(wfp.FWPM_CONDITION_ICMP_TYPE, wfp.FWP_UINT16, message), numberCondition(wfp.FWPM_CONDITION_ICMP_CODE, wfp.FWP_UINT16, 0)}
-		}
-		if err = addProtectionRule(h, "ndp-out-133-router", wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V6, 12, true, append(icmp(133), numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_ADDRESS, wfp.FWP_BYTE_ARRAY16_TYPE, uintptr(unsafe.Pointer(&allRoutersV6))))); err != nil {
-			return err
-		}
-		for _, message := range []uintptr{134, 135, 136} {
-			for _, scope := range []struct {
-				name string
-				mask *wfp.IPv6Mask
-			}{{"link", &linkLocalV6}, {"multicast", &multicastLocalV6}} {
-				if err = addProtectionRule(h, fmt.Sprintf("ndp-out-%d-%s", message, scope.name), wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V6, 12, true, append(icmp(message), ipv6PrefixCondition(scope.mask))); err != nil {
-					return err
-				}
-			}
-		}
-		for _, message := range []uintptr{133, 134, 135, 136} {
-			if err = addProtectionRule(h, fmt.Sprintf("ndp-in-%d-link", message), wfp.LayerReceiveV6, 12, true, append(icmp(message), ipv6PrefixCondition(&linkLocalV6))); err != nil {
-				return err
-			}
-		}
-		for _, message := range []uintptr{133, 135} {
-			if err = addProtectionRule(h, fmt.Sprintf("ndp-in-%d-unspecified", message), wfp.LayerReceiveV6, 12, true, append(icmp(message), numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_ADDRESS, wfp.FWP_BYTE_ARRAY16_TYPE, uintptr(unsafe.Pointer(&unspecifiedV6))))); err != nil {
-				return err
-			}
-		}
-		runtime.KeepAlive(appID)
-		runtime.KeepAlive(dhcpID)
-		runtime.KeepAlive(luid)
 	}
 	if err = wfp.Commit(h); err != nil {
 		return err
 	}
 	committed = true
 	return nil
+}
+
+var aleProtectionLayers = []struct {
+	suffix string
+	key    windows.GUID
+}{
+	{"-out-v4", wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V4},
+	{"-out-v6", wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V6},
+	{"-in-v4", wfp.LayerReceiveV4},
+	{"-in-v6", wfp.LayerReceiveV6},
+}
+
+type protectionRules struct {
+	sublayer windows.GUID
+	provider *windows.GUID
+}
+
+func (rules protectionRules) key(label string) windows.GUID {
+	if rules.provider == nil {
+		return ownedGUID("session-" + label)
+	}
+	return ownedGUID(label)
+}
+
+func (rules protectionRules) install(h uintptr, corePath string, luid uint64) error {
+	appID, appErr := wfp.AppID(corePath)
+	if appErr != nil {
+		return appErr
+	}
+	defer wfp.Free(unsafe.Pointer(&appID))
+	system, systemErr := windows.GetSystemDirectory()
+	if systemErr != nil {
+		return systemErr
+	}
+	dhcpID, dhcpErr := wfp.AppID(filepath.Join(system, "svchost.exe"))
+	if dhcpErr != nil {
+		return dhcpErr
+	}
+	defer wfp.Free(unsafe.Pointer(&dhcpID))
+	var err error
+	for _, ruleLayer := range aleProtectionLayers {
+		suffix, layer := ruleLayer.suffix, ruleLayer.key
+		if err = rules.add(h, "loopback"+suffix, layer, 15, true, []wfp.FWPM_FILTER_CONDITION0{{FieldKey: wfp.ConditionFlags, MatchType: wfp.FWP_MATCH_FLAGS_ALL_SET, ConditionValue: wfp.FWP_CONDITION_VALUE0{Type: wfp.FWP_UINT32, Value: 1}}}); err != nil {
+			return err
+		}
+		if err = rules.add(h, "engine"+suffix, layer, 14, true, []wfp.FWPM_FILTER_CONDITION0{applicationCondition(appID)}); err != nil {
+			return err
+		}
+		if luid != 0 {
+			if err = rules.addTunnel(h, suffix, layer, &luid); err != nil {
+				return err
+			}
+		}
+		if err = rules.add(h, "block"+suffix, layer, 0, false, nil); err != nil {
+			return err
+		}
+	}
+	ports := func(local, remote uintptr) []wfp.FWPM_FILTER_CONDITION0 {
+		return []wfp.FWPM_FILTER_CONDITION0{numberCondition(wfp.FWPM_CONDITION_IP_PROTOCOL, wfp.FWP_UINT8, 17), numberCondition(wfp.FWPM_CONDITION_IP_LOCAL_PORT, wfp.FWP_UINT16, local), numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_PORT, wfp.FWP_UINT16, remote), applicationCondition(dhcpID)}
+	}
+	dhcp4out := append(ports(68, 67), numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_ADDRESS, wfp.FWP_UINT32, 0xffffffff))
+	if err = rules.add(h, "dhcp-out-v4", wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V4, 12, true, dhcp4out); err != nil {
+		return err
+	}
+	if err = rules.add(h, "dhcp-in-v4", wfp.LayerReceiveV4, 12, true, ports(68, 67)); err != nil {
+		return err
+	}
+	for _, multicast := range []struct {
+		name    string
+		address *wfp.FWP_BYTE_ARRAY16
+	}{{"link", &dhcpV6Link}, {"site", &dhcpV6Site}} {
+		conditions := append(ports(546, 547), numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_ADDRESS, wfp.FWP_BYTE_ARRAY16_TYPE, uintptr(unsafe.Pointer(multicast.address))))
+		if err = rules.add(h, "dhcp-out-v6-"+multicast.name, wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V6, 12, true, conditions); err != nil {
+			return err
+		}
+	}
+	if err = rules.add(h, "dhcp-in-v6-link", wfp.LayerReceiveV6, 12, true, append(ports(546, 547), ipv6PrefixCondition(&linkLocalV6))); err != nil {
+		return err
+	}
+	icmp := func(message uintptr) []wfp.FWPM_FILTER_CONDITION0 {
+		return []wfp.FWPM_FILTER_CONDITION0{numberCondition(wfp.FWPM_CONDITION_IP_PROTOCOL, wfp.FWP_UINT8, 58), numberCondition(wfp.FWPM_CONDITION_ICMP_TYPE, wfp.FWP_UINT16, message), numberCondition(wfp.FWPM_CONDITION_ICMP_CODE, wfp.FWP_UINT16, 0)}
+	}
+	if err = rules.add(h, "ndp-out-133-router", wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V6, 12, true, append(icmp(133), numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_ADDRESS, wfp.FWP_BYTE_ARRAY16_TYPE, uintptr(unsafe.Pointer(&allRoutersV6))))); err != nil {
+		return err
+	}
+	for _, message := range []uintptr{134, 135, 136} {
+		for _, scope := range []struct {
+			name string
+			mask *wfp.IPv6Mask
+		}{{"link", &linkLocalV6}, {"multicast", &multicastLocalV6}} {
+			if err = rules.add(h, fmt.Sprintf("ndp-out-%d-%s", message, scope.name), wfp.FWPM_LAYER_ALE_AUTH_CONNECT_V6, 12, true, append(icmp(message), ipv6PrefixCondition(scope.mask))); err != nil {
+				return err
+			}
+		}
+	}
+	for _, message := range []uintptr{133, 134, 135, 136} {
+		if err = rules.add(h, fmt.Sprintf("ndp-in-%d-link", message), wfp.LayerReceiveV6, 12, true, append(icmp(message), ipv6PrefixCondition(&linkLocalV6))); err != nil {
+			return err
+		}
+	}
+	for _, message := range []uintptr{133, 135} {
+		if err = rules.add(h, fmt.Sprintf("ndp-in-%d-unspecified", message), wfp.LayerReceiveV6, 12, true, append(icmp(message), numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_ADDRESS, wfp.FWP_BYTE_ARRAY16_TYPE, uintptr(unsafe.Pointer(&unspecifiedV6))))); err != nil {
+			return err
+		}
+	}
+	runtime.KeepAlive(appID)
+	runtime.KeepAlive(dhcpID)
+	runtime.KeepAlive(luid)
+	return nil
+}
+
+func (rules protectionRules) addTunnel(h uintptr, suffix string, layer windows.GUID, luid *uint64) error {
+	// WFP embeds a pointer to its UINT64 condition value.
+	var pin runtime.Pinner
+	pin.Pin(luid)
+	defer pin.Unpin()
+	return rules.add(h, "tunnel"+suffix, layer, 13, true, []wfp.FWPM_FILTER_CONDITION0{
+		numberCondition(wfp.ConditionLocalInterface, wfp.FWP_UINT64, uintptr(unsafe.Pointer(luid))),
+	})
 }
 
 func numberCondition(field windows.GUID, kind uint32, value uintptr) wfp.FWPM_FILTER_CONDITION0 {
@@ -346,11 +375,14 @@ func ipv6PrefixCondition(value *wfp.IPv6Mask) wfp.FWPM_FILTER_CONDITION0 {
 	return numberCondition(wfp.FWPM_CONDITION_IP_REMOTE_ADDRESS, wfp.FWP_V6_ADDR_MASK, uintptr(unsafe.Pointer(value)))
 }
 
-func addProtectionRule(h uintptr, label string, layer windows.GUID, weight uint8, permit bool, conditions []wfp.FWPM_FILTER_CONDITION0) error {
+func (rules protectionRules) add(h uintptr, label string, layer windows.GUID, weight uint8, permit bool, conditions []wfp.FWPM_FILTER_CONDITION0) error {
 	if err := validateInstalledRule(label, weight, permit, len(conditions)); err != nil {
 		return err
 	}
-	filter := wfp.FWPM_FILTER0{FilterKey: ownedGUID(label), DisplayData: display("Raah "+label, "Persistent inbound/outbound ALE full-tunnel protection"), Flags: 1, ProviderKey: &providerID, LayerKey: layer, SubLayerKey: sublayerID, Weight: wfp.FWP_VALUE0{Type: wfp.FWP_UINT8, Value: uintptr(weight)}, NumFilterConditions: uint32(len(conditions)), Action: wfp.FWPM_ACTION0{Type: wfp.FWP_ACTION_BLOCK}}
+	filter := wfp.FWPM_FILTER0{FilterKey: rules.key(label), DisplayData: display("Raah "+label, "Inbound and outbound ALE full-tunnel protection"), ProviderKey: rules.provider, LayerKey: layer, SubLayerKey: rules.sublayer, Weight: wfp.FWP_VALUE0{Type: wfp.FWP_UINT8, Value: uintptr(weight)}, NumFilterConditions: uint32(len(conditions)), Action: wfp.FWPM_ACTION0{Type: wfp.FWP_ACTION_BLOCK}}
+	if rules.provider != nil {
+		filter.Flags = 1 // FWPM_FILTER_FLAG_PERSISTENT.
+	}
 	if len(conditions) > 0 {
 		filter.FilterCondition = &conditions[0]
 	}

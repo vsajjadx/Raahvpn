@@ -9,6 +9,7 @@ class VpnStatus {
     this.startedAt,
     this.externalStart = false,
     this.externalStartId,
+    this.trafficBlocked = false,
   });
 
   final String state;
@@ -16,6 +17,7 @@ class VpnStatus {
   final DateTime? startedAt;
   final bool externalStart;
   final int? externalStartId;
+  final bool trafficBlocked;
 
   bool get isConnected => state == 'connected';
   bool get isConnecting => state == 'connecting';
@@ -35,6 +37,7 @@ class VpnStatus {
       state: accepted.contains(state) ? state : 'error',
       message: value['message']?.toString(),
       externalStart: value['externalStart'] == true,
+      trafficBlocked: value['trafficBlocked'] == true,
       externalStartId: value['externalStartId'] is int
           ? value['externalStartId'] as int
           : null,

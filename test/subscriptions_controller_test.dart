@@ -6,7 +6,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:raah/core/controller.dart';
 import 'package:raah/core/runtime_web.dart';
+import 'package:raah/core/shared_entry.dart';
 import 'package:raah/core/subscription_response.dart';
+import 'package:raah/core/subscriptions.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -60,6 +62,49 @@ void main() {
     expect(controller.profiles.length, 2);
     controller.dispose();
   });
+
+  test(
+    'Raah files and links import subscription URLs through the provider',
+    () async {
+      const direct = VpnSubscription(
+        id: 'first',
+        name: 'Office',
+        url: 'https://provider.example:8443/',
+      );
+      const tokenized = VpnSubscription(
+        id: 'second',
+        name: 'Travel',
+        url: 'https://provider.example/?token=%2F%2Ba&token=b',
+      );
+      final fetched = <String>[];
+      final controller = VpnController(
+        runtime: PreviewVpnRuntime(),
+        subscriptionFetcher: (url) async {
+          fetched.add(url);
+          return const SubscriptionResponse(
+            'trojan://test@vpn.example:443#VPN',
+          );
+        },
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      expect(
+        await controller.importProfiles(SharedEntry.subscription(direct).link),
+        1,
+      );
+      expect(
+        await controller.importProfiles(
+          SharedEntry.subscription(tokenized).fileContents,
+        ),
+        1,
+      );
+      expect(fetched, [direct.url, tokenized.url]);
+      expect(controller.subscriptions.map((item) => item.name), [
+        direct.name,
+        tokenized.name,
+      ]);
+    },
+  );
 
   test(
     'a second subscription can include unsupported entries and comments',

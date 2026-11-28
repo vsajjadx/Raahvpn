@@ -28,6 +28,8 @@ class ServerLocation {
   };
 }
 
+String exitCountryName(String code) => _location(code, 'exit').label;
+
 /// Prefer a separate presentation-only [explicitCountryCode] (ISO alpha-2).
 /// Legacy `config.countryCode` and `config.country` alpha-2 values are read for
 /// compatibility; this helper never inserts metadata into an engine config.

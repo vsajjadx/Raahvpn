@@ -174,10 +174,14 @@ void main() {
     });
     final compiled = ConfigBuilder.build(
       p,
-      const VpnSettings(),
+      const VpnSettings(strictRoute: false),
       platform: 'windows',
     );
     expect((compiled['route'] as Map)['final'], 'wg-bypass');
+    expect(
+      () => ConfigBuilder.build(p, const VpnSettings(), platform: 'windows'),
+      throwsFormatException,
+    );
   });
   test('WireGuard default route in one family blocks missing family instead of leaking', () {
     final v4 = ProfileImporter.parse(wireguard(routes: '0.0.0.0/0')).single;

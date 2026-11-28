@@ -49,20 +49,22 @@ type nativeBackend interface {
 }
 
 type desktopHost struct {
-	backend nativeBackend
-	assets  fs.FS
-	host    string
-	origin  string
-	prefix  string
-	token   string
-	index   []byte
-	pick    func() (*string, error)
-	pickQR  func() (*string, error)
-	client  *http.Client
+	backend              nativeBackend
+	assets               fs.FS
+	host                 string
+	origin               string
+	prefix               string
+	token                string
+	index                []byte
+	pick                 func() (*string, error)
+	pickQR               func() (*string, error)
+	pickShareDestination func(string) (*string, error)
+	openTimeZoneSettings func() error
+	client               *http.Client
 }
 
 var nativeMethods = map[string]bool{
-	"capabilities": true, "status": true, "connect": true, "disconnect": true,
+	"capabilities": true, "status": true, "connect": true, "replaceActive": true, "disconnect": true,
 	"listApps": true, "secureRead": true, "secureWrite": true,
 	"protectionStatus": true, "setProtection": true, "probeLatency": true,
 	"nativeCapabilities": true, "connectNative": true,
@@ -224,6 +226,23 @@ func (h *desktopHost) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeEnvelope(w, http.StatusOK, image, "", "")
+		return
+	}
+	if request.Method == "saveSharedEntry" {
+		h.saveSharedEntry(ctx, w, request.Args)
+		return
+	}
+	if request.Method == "openTimeZoneSettings" {
+		var args map[string]json.RawMessage
+		if json.Unmarshal(request.Args, &args) != nil || len(args) != 0 {
+			writeEnvelope(w, http.StatusOK, nil, "INVALID_INPUT", "Unexpected date and time settings arguments.")
+			return
+		}
+		if h.openTimeZoneSettings == nil || h.openTimeZoneSettings() != nil {
+			writeEnvelope(w, http.StatusOK, nil, "SETTINGS_UNAVAILABLE", "Could not open Windows date and time settings.")
+			return
+		}
+		writeEnvelope(w, http.StatusOK, nil, "", "")
 		return
 	}
 	if request.Method == "fetchSubscription" {

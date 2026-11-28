@@ -38,7 +38,8 @@ class MainActivity : FlutterActivity() {
     private val listener: (Map<String, Any>) -> Unit = { status ->
         eventSink?.success(status)
         if (status["state"] in setOf("connected", "error", "disconnected")) {
-            completeConnection(status)
+            val rejection = status["replacementError"] as? String
+            completeConnection(if (rejection == null) status else mapOf("state" to "error", "message" to rejection))
         }
     }
 
@@ -102,6 +103,14 @@ class MainActivity : FlutterActivity() {
                             result.error("SETTINGS_UNAVAILABLE", "Android VPN settings are unavailable.", null)
                         }
                     }
+                    "openTimeZoneSettings" -> {
+                        try {
+                            startActivity(Intent(Settings.ACTION_DATE_SETTINGS))
+                            result.success(null)
+                        } catch (_: Exception) {
+                            result.error("SETTINGS_UNAVAILABLE", "Android date and time settings are unavailable.", null)
+                        }
+                    }
                     "connect", "replaceActive" -> {
                         val config = call.argument<String>("config")
                         val mode = call.argument<String>("appsMode") ?: "all"
@@ -124,11 +133,13 @@ class MainActivity : FlutterActivity() {
                         } else {
                             connectResult = result
                             val request = VpnRuntime.begin(config, mode, packages.distinct())
-                            permissionRequest = request
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
-                            } else prepareVpn(request)
+                            if (RaahVpnService.instance?.retryRetained(request) != true) {
+                                permissionRequest = request
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                                    requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
+                                } else prepareVpn(request)
+                            }
                         }
                     }
                     "disconnect" -> {

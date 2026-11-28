@@ -21,6 +21,7 @@ class WindowsConnection extends StatelessWidget {
     this.exitCountryCode,
     this.exitIpAddress,
     this.publicIp,
+    this.onReleaseNetwork,
   });
 
   final Widget? latency;
@@ -35,6 +36,7 @@ class WindowsConnection extends StatelessWidget {
   final VpnProfile? profile;
   final VoidCallback? onPower;
   final VoidCallback? onChoose;
+  final VoidCallback? onReleaseNetwork;
 
   @override
   Widget build(BuildContext context) {
@@ -49,6 +51,7 @@ class WindowsConnection extends StatelessWidget {
       _ => const Color(0xffa4b6c8),
     };
     final stateLabel = switch (status.state) {
+      'error' || 'disconnected' when status.trafficBlocked => 'Traffic blocked',
       'connected' => internetVerified == false ? 'Tunnel active' : 'Connected',
       'connecting' => 'Connecting…',
       'disconnecting' => 'Disconnecting…',
@@ -234,6 +237,11 @@ class WindowsConnection extends StatelessWidget {
                 height: 1.28,
               ),
             ),
+          ),
+        if (onReleaseNetwork != null)
+          TextButton(
+            onPressed: onReleaseNetwork,
+            child: const Text('Allow internet without VPN'),
           ),
         const SizedBox(height: 10),
         Tooltip(

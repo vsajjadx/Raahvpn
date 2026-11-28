@@ -18,6 +18,10 @@ func TestEngineAcceptsBundledTor(t *testing.T) {
 }
 func TestDirectRoutingAllowsBootstrapButRejectsDirectTraffic(t *testing.T) {
 	config := map[string]any{"outbounds": []any{map[string]any{"type": "direct", "tag": "bootstrap"}, map[string]any{"type": "vless", "tag": "proxy"}}, "dns": map[string]any{"servers": []any{map[string]any{"tag": "raah-bootstrap", "type": "https", "server": "1.1.1.1", "server_port": float64(443), "path": "/dns-query", "tls": map[string]any{"server_name": "cloudflare-dns.com", "enabled": true}, "detour": "bootstrap"}}}, "route": map[string]any{"final": "proxy"}}
+	dnsConfig := config["dns"].(map[string]any)
+	servers := dnsConfig["servers"].([]any)
+	dnsConfig["servers"] = append(servers, map[string]any{"tag": "app-dns", "type": "https", "detour": "proxy"})
+	dnsConfig["final"] = "app-dns"
 	if directRouting(config) {
 		t.Fatal("bootstrap resolution is not an application bypass")
 	}
@@ -66,6 +70,41 @@ func TestSelectorCannotChooseDirectWhileProtected(t *testing.T) {
 	config := map[string]any{"outbounds": []any{map[string]any{"type": "direct", "tag": "bypass"}, map[string]any{"type": "selector", "tag": "select", "outbounds": []any{"proxy", "bypass"}}}, "route": map[string]any{"final": "select"}}
 	if !directRouting(config) {
 		t.Fatal("selector could allow direct egress")
+	}
+}
+
+func TestStrictTunnelClassifiesDirectDNSAndImplicitRoutes(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		dns       map[string]any
+		route     map[string]any
+		outbounds []any
+	}{
+		{
+			name:      "implicit direct outbound",
+			outbounds: []any{map[string]any{"tag": "direct", "type": "direct"}},
+		},
+		{
+			name: "bootstrap resolver used for application queries",
+			dns: map[string]any{
+				"final":   "raah-bootstrap",
+				"servers": []any{map[string]any{"tag": "raah-bootstrap", "type": "https", "server": "1.1.1.1", "server_port": float64(443), "path": "/dns-query", "tls": map[string]any{"enabled": true, "server_name": "cloudflare-dns.com"}}},
+			},
+		},
+		{
+			name: "direct DNS through a detour field",
+			dns: map[string]any{
+				"final":   "app-dns",
+				"servers": []any{map[string]any{"tag": "app-dns", "type": "https", "detour": "direct"}},
+			},
+			outbounds: []any{map[string]any{"tag": "proxy", "type": "vless"}, map[string]any{"tag": "direct", "type": "direct"}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if !directRouting(map[string]any{"dns": test.dns, "route": test.route, "outbounds": test.outbounds}) {
+				t.Fatal("expected intentional direct application traffic to be detected")
+			}
+		})
 	}
 }
 

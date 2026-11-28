@@ -20,8 +20,12 @@ class RaahVpnTileService : TileService() {
     override fun onDestroy() { VpnRuntime.removeListener(listener); super.onDestroy() }
     override fun onClick() { super.onClick(); if (isLocked) unlockAndRun { toggle() } else toggle() }
     private fun toggle() {
-        val state = VpnRuntime.status()["state"] as? String ?: "disconnected"
-        if (state == "connecting" || state == "connected") { QuickSettingsActions.stop(applicationContext); return }
+        val status = VpnRuntime.status()
+        val state = status["state"] as? String ?: "disconnected"
+        if (state == "connecting" || state == "connected" || status["trafficBlocked"] == true) {
+            QuickSettingsActions.stop(applicationContext)
+            return
+        }
         if (state == "disconnecting" || RaahVpnService.instance != null) { updateTile(); return }
         if (!hasProfile() || !hasVpnPermission()) { updateTile(); return }
         val token = VpnRuntime.beginRestoration(externalStart = true)
@@ -40,11 +44,13 @@ class RaahVpnTileService : TileService() {
 
     private fun updateTile() {
         val tile = qsTile ?: return
-        val state = VpnRuntime.status()["state"] as? String ?: "disconnected"
+        val status = VpnRuntime.status()
+        val state = status["state"] as? String ?: "disconnected"
         val busy = state in setOf("connecting", "connected", "disconnecting") || RaahVpnService.instance != null
         val profile = !busy && hasProfile()
         val display = QuickSettingsTileState.fromRuntime(
-            state, RaahVpnService.instance != null, profile, hasPermission = !profile || hasVpnPermission()
+            state, RaahVpnService.instance != null, profile, hasPermission = !profile || hasVpnPermission(),
+            trafficBlocked = status["trafficBlocked"] == true,
         )
         tile.label = getString(R.string.quick_settings_tile_label)
         tile.icon = Icon.createWithResource(this, R.drawable.ic_vpn_tile)

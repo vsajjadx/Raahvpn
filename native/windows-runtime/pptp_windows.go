@@ -48,11 +48,20 @@ func checkPPTPSupport() bool {
 	return err == nil && entry.close() == nil
 }
 
-func (e *Engine) connectPPTP(ctx context.Context, settings pptpSettings) (Status, error) {
+func (e *Engine) connectPPTP(ctx context.Context, settings pptpSettings, replacementGeneration *uint64) (Status, error) {
 	e.mu.Lock()
-	if e.closed || e.pptp != nil || e.current.State == "connecting" || e.current.State == "connected" || e.current.State == "disconnecting" {
+	if replacementGeneration != nil && e.generation != *replacementGeneration {
+		e.mu.Unlock()
+		return e.Status(), context.Canceled
+	}
+	if e.closed || e.stopping || e.pptp != nil || e.process != nil || e.current.State == "connecting" || e.current.State == "connected" || e.current.State == "disconnecting" {
 		e.mu.Unlock()
 		return e.Status(), errors.New("The engine is busy with another operation.")
+	}
+	if err := e.releaseSessionGuard(); err != nil {
+		status := e.current
+		e.mu.Unlock()
+		return status, err
 	}
 	e.generation++
 	generation := e.generation

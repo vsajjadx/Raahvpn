@@ -13,6 +13,7 @@ import 'models.dart';
 import 'profile_importer.dart';
 import 'runtime.dart';
 import 'host_environment.dart';
+import 'shared_entry.dart';
 import 'subscriptions.dart';
 import 'subscription_fetcher.dart';
 
@@ -842,6 +843,15 @@ class VpnController extends ChangeNotifier {
     ImportOptions options = const ImportOptions(),
   }) async {
     _assertEditable(allowConnected: true);
+    final shared = SharedEntry.tryParse(text);
+    if (shared case SharedEntry(
+      name: final sharedName,
+      subscriptionUrl: final String url,
+    )) {
+      final label = name?.trim().isNotEmpty == true ? name!.trim() : sharedName;
+      await addSubscription(name: label, url: url);
+      return _subscriptions.last.profileIds.length;
+    }
     final uri = Uri.tryParse(text.trim());
     // A URL with a subscription path/query is not an HTTPS proxy endpoint.
     if (uri != null &&
@@ -1103,7 +1113,7 @@ class VpnController extends ChangeNotifier {
     );
     try {
       final start = switchRuntime?.replaceActive ?? _runtime.connect;
-      final next = await start(
+      var next = await start(
         config: config,
         appsMode: _settings.routingMode.name,
         packages: profile.protocol == 'pptp'
@@ -1111,35 +1121,61 @@ class VpnController extends ChangeNotifier {
             : _settings.apps.map((a) => a.id).toList(),
       );
       if (generation != _generation || _disposed) return;
-      if (previous != null && next.state == 'error') {
-        final observed = await _runtime.status();
+      if (next.state == 'error') {
+        final observed = await _observeRuntimeStatus();
         if (generation != _generation || _disposed) return;
-        if (observed.isConnected) {
+        if (previous != null && observed?.isConnected == true) {
           _runningProfile = previous;
           _log(
             next.message ?? 'Could not switch the active VPN profile.',
             level: 'warning',
           );
-          _onStatus(observed);
+          _onStatus(observed!);
           return;
         }
+        if (observed?.trafficBlocked == true) next = observed!;
       }
       _wantConnection = next.isConnected || next.isConnecting;
       if (next.isConnected) _runningProfile = profile;
       _onStatus(next);
     } on FormatException catch (error) {
-      _startFailure(generation, error.message.toString());
+      await _recoverStartFailure(generation, previous, error.message.toString());
     } catch (_) {
-      _startFailure(generation);
+      await _recoverStartFailure(generation, previous);
     }
   }
 
-  void _startFailure(int generation, [String? message]) {
+  Future<VpnStatus?> _observeRuntimeStatus() async {
+    try {
+      return await _runtime.status().timeout(const Duration(seconds: 2));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _recoverStartFailure(
+    int generation,
+    VpnProfile? previous, [
+    String? message,
+  ]) async {
+    final observed = await _observeRuntimeStatus();
+    if (generation != _generation || _disposed) return;
+    if (previous != null && observed?.isConnected == true) {
+      _runningProfile = previous;
+      _log(message ?? 'Could not switch the active VPN profile.', level: 'warning');
+      _onStatus(observed!);
+    } else {
+      _startFailure(generation, message, observed?.trafficBlocked);
+    }
+  }
+
+  void _startFailure(int generation, [String? message, bool? trafficBlocked]) {
     if (generation != _generation || _disposed) return;
     _wantConnection = false;
     _onStatus(
       VpnStatus(
         state: 'error',
+        trafficBlocked: trafficBlocked ?? _status.trafficBlocked,
         message: message ?? 'Could not start the tunnel. Check the VPN engine and system permissions.',
       ),
     );
@@ -1195,14 +1231,16 @@ class VpnController extends ChangeNotifier {
   Future<bool> _stopTunnel(int generation, {bool switching = false}) async {
     _closedExternalStartId = _externalStartId;
     _wantConnection = false;
+    final trafficWasBlocked = _status.trafficBlocked;
     _onStatus(
       VpnStatus(
         state: 'disconnecting',
         message: switching ? 'Switching server…' : 'Stopping the tunnel…',
       ),
     );
-    const stopFailure = VpnStatus(
+    final stopFailure = VpnStatus(
       state: 'error',
+      trafficBlocked: trafficWasBlocked,
       message:
           'Could not confirm the tunnel stopped. Check the system VPN status.',
     );
@@ -1380,7 +1418,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.31',
+    'appVersion': '0.3.32',
     'platform': preview
         ? 'browser'
         : desktopHost

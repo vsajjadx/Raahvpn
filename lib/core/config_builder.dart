@@ -6,6 +6,7 @@ import 'pptp.dart';
 
 class ConfigBuilder {
   static const _serverDns = 'raah-server-dns';
+  static const _bootstrapDns = 'raah-bootstrap';
   static Map<String, dynamic> build(
     VpnProfile profile,
     VpnSettings settings, {
@@ -88,10 +89,33 @@ class ConfigBuilder {
     if (selected == null) {
       throw const FormatException('The configuration has no usable outbound.');
     }
-    final target = route['final'] as String? ?? selected['tag'] as String;
+    final configuredTarget = route['final'] as String? ?? selected['tag'] as String;
+    final target = settings.strictRoute &&
+            configuredTarget == 'wg-bypass' &&
+            _hasWireGuardDefaultRouteWithoutOtherFamily(endpoints)
+        ? selected['tag'] as String
+        : configuredTarget;
     if (!nodes.any((x) => x['tag'] == target)) {
       throw const FormatException(
         'route.final must reference an existing outbound.',
+      );
+    }
+    bool routesDirect(String tag, [Set<String>? visited]) {
+      if (tag == 'raah-direct' || tag == IranRouting.direct) return true;
+      final seen = visited ?? <String>{};
+      if (!seen.add(tag)) return false;
+      final node = nodes.where((node) => node['tag'] == tag).firstOrNull;
+      if (node?['type'] == 'direct') return true;
+      if (node?['type'] != 'selector' && node?['type'] != 'urltest') return false;
+      return [
+        if (node?['default'] case final String tag) tag,
+        ...(node?['outbounds'] as List? ?? []).whereType<String>(),
+      ].any((member) => routesDirect(member, seen));
+    }
+    if (settings.strictRoute &&
+        (routesDirect(target) || _usesDirectRoute(route['rules'], routesDirect))) {
+      throw const FormatException(
+        'Strict routing blocks direct routes in this profile. Turn it off only if the profile is meant to bypass the VPN.',
       );
     }
     outbounds.add({'type': 'direct', 'tag': 'raah-direct'});
@@ -235,12 +259,41 @@ class ConfigBuilder {
         'Use imported DNS tags that do not start with raah-.',
       );
     }
-    if (dnsMap['final'] == _serverDns ||
-        _usesServerDns(dnsMap['rules']) ||
-        _usesServerDns(route['rules'])) {
+    if ({_serverDns, _bootstrapDns}.contains(dnsMap['final']) ||
+        _usesBootstrapDns(dnsMap['rules']) ||
+        _usesBootstrapDns(route['rules'])) {
       throw const FormatException(
         'Network DNS is reserved for VPN server names.',
       );
+    }
+    if (settings.strictRoute) {
+      _removeDnsClientSubnet(dnsMap);
+      _removeDnsClientSubnet(route['rules']);
+      for (final server in servers) {
+        _removeDnsClientSubnet(server);
+        final type = server['type'];
+        if (type == 'hosts' || type == 'fakeip') continue;
+        if (!{'udp', 'tcp', 'tls', 'https', 'quic', 'h3'}.contains(type)) {
+          throw const FormatException(
+            'Strict routing requires imported DNS servers to use a supported transport through the VPN.',
+          );
+        }
+        final detour = server['detour'];
+        if (detour == null || detour == '') {
+          server['detour'] = target;
+        } else if (detour is! String || routesDirect(detour)) {
+          throw const FormatException(
+            'Strict routing blocks DNS detours that bypass the VPN.',
+          );
+        }
+        final tls = server['tls'];
+        if (tls is Map && (tls['enabled'] == false || tls['insecure'] == true)) {
+          throw const FormatException(
+            'Strict routing requires verification of imported DNS certificates.',
+          );
+        }
+      }
+      if (!settings.ipv6) dnsMap['strategy'] = 'ipv4_only';
     }
     var usesNetworkDns = false;
     for (final node in outbounds) {
@@ -258,7 +311,7 @@ class ConfigBuilder {
     // Application DNS uses the selected VPN outbound.
     servers.add({
       'type': 'https',
-      'tag': 'raah-bootstrap',
+      'tag': _bootstrapDns,
       'server': '1.1.1.1',
       'server_port': 443,
       'path': '/dns-query',
@@ -285,7 +338,7 @@ class ConfigBuilder {
         'server_port': uri.hasPort ? uri.port : 443,
         'path': uri.path.isEmpty ? '/dns-query' : uri.path,
         'tls': {'enabled': true, 'server_name': host},
-        if (!ipLiteral) 'domain_resolver': 'raah-bootstrap',
+        if (!ipLiteral) 'domain_resolver': _bootstrapDns,
         'detour': target,
       });
       dnsMap['final'] = 'raah-dns';
@@ -327,17 +380,61 @@ class ConfigBuilder {
     }
     dnsMap['servers'] = servers;
     config['dns'] = dnsMap;
-    route.putIfAbsent('default_domain_resolver', () => 'raah-bootstrap');
+    route.putIfAbsent('default_domain_resolver', () => _bootstrapDns);
     config['route'] = route;
     config['log'] = {'level': 'warn', 'timestamp': true};
     return config;
   }
 
-  static bool _usesServerDns(Object? value) {
+  static bool _hasWireGuardDefaultRouteWithoutOtherFamily(
+    List<Map<String, dynamic>> endpoints,
+  ) {
+    final endpoint = endpoints.singleOrNull;
+    if (endpoint?['type'] != 'wireguard') return false;
+    final peers = endpoint?['peers'] as List? ?? [];
+    final prefixes = [
+      for (final peer in peers.whereType<Map>())
+        ...switch (peer['allowed_ips']) {
+          final String prefix => [prefix],
+          final List prefixes => prefixes.whereType<String>(),
+          _ => const <String>[],
+        },
+    ];
+    return (prefixes.contains('0.0.0.0/0') &&
+            prefixes.every((prefix) => !prefix.contains(':'))) ||
+        (prefixes.contains('::/0') &&
+            prefixes.every((prefix) => prefix.contains(':')));
+  }
+
+  static bool _usesDirectRoute(Object? value, bool Function(String) isDirect) {
     if (value is Map) {
-      return value['server'] == _serverDns || value.values.any(_usesServerDns);
+      final outbound = value['outbound'];
+      return (outbound is String && isDirect(outbound)) ||
+          value.values.any((child) => _usesDirectRoute(child, isDirect));
     }
-    return value is List && value.any(_usesServerDns);
+    return value is List &&
+        value.any((child) => _usesDirectRoute(child, isDirect));
+  }
+
+  static bool _usesBootstrapDns(Object? value) {
+    if (value is Map) {
+      return {_serverDns, _bootstrapDns}.contains(value['server']) ||
+          value.values.any(_usesBootstrapDns);
+    }
+    return value is List && value.any(_usesBootstrapDns);
+  }
+
+  static void _removeDnsClientSubnet(Object? value) {
+    if (value is Map) {
+      value.remove('client_subnet');
+      for (final child in value.values) {
+        _removeDnsClientSubnet(child);
+      }
+    } else if (value is List) {
+      for (final child in value) {
+        _removeDnsClientSubnet(child);
+      }
+    }
   }
 
   static Uri _dnsUri(VpnSettings settings) {

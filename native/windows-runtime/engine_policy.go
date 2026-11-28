@@ -30,10 +30,15 @@ func unsafeEngineConfig(value any) bool {
 
 func directRouting(config map[string]any) bool {
 	nodes := map[string]map[string]any{}
-	if values, ok := config["outbounds"].([]any); ok {
+	firstOutbound := ""
+	for _, list := range []string{"outbounds", "endpoints"} {
+		values, _ := config[list].([]any)
 		for _, value := range values {
 			if node, ok := value.(map[string]any); ok {
 				if tag, ok := node["tag"].(string); ok {
+					if firstOutbound == "" {
+						firstOutbound = tag
+					}
 					nodes[tag] = node
 				}
 			}
@@ -65,40 +70,45 @@ func directRouting(config map[string]any) bool {
 	}
 	targetsDirect := func(tag string) bool { return direct(tag, map[string]bool{}) }
 	route, _ := config["route"].(map[string]any)
-	if target, ok := route["final"].(string); ok && targetsDirect(target) {
+	target, _ := route["final"].(string)
+	if target == "" {
+		target = firstOutbound
+	}
+	if targetsDirect(target) {
 		return true
 	}
 	const serverDNS = "raah-server-dns"
-	var scans func(any) bool
-	scans = func(value any) bool {
+	const bootstrapDNS = "raah-bootstrap"
+	var scans func(any, bool) bool
+	scans = func(value any, applicationDNS bool) bool {
 		switch v := value.(type) {
 		case map[string]any:
-			if v["server"] == serverDNS {
+			if v["server"] == serverDNS || (applicationDNS && v["server"] == bootstrapDNS) {
 				return true
 			}
 			if target, ok := v["outbound"].(string); ok && targetsDirect(target) {
 				return true
 			}
 			for _, child := range v {
-				if scans(child) {
+				if scans(child, applicationDNS) {
 					return true
 				}
 			}
 		case []any:
 			for _, child := range v {
-				if scans(child) {
+				if scans(child, applicationDNS) {
 					return true
 				}
 			}
 		}
 		return false
 	}
-	if route["default_domain_resolver"] == serverDNS || scans(route["default_domain_resolver"]) || scans(route["rules"]) {
+	if route["default_domain_resolver"] == serverDNS || scans(route["default_domain_resolver"], false) || scans(route["rules"], true) {
 		return true
 	}
 	dns, _ := config["dns"].(map[string]any)
 	finalDNS, _ := dns["final"].(string)
-	if finalDNS == serverDNS || scans(dns["rules"]) {
+	if finalDNS == serverDNS || finalDNS == bootstrapDNS || scans(dns["rules"], true) {
 		return true
 	}
 	if values, ok := dns["servers"].([]any); ok {
@@ -106,6 +116,9 @@ func directRouting(config map[string]any) bool {
 			server, ok := value.(map[string]any)
 			if !ok {
 				continue
+			}
+			if server["tag"] == bootstrapDNS && index == 0 && finalDNS == "" {
+				return true
 			}
 			kind, _ := server["type"].(string)
 			if server["tag"] == serverDNS {
@@ -124,7 +137,7 @@ func directRouting(config map[string]any) bool {
 				port, _ := server["server_port"].(float64)
 				legacyBootstrap := kind == "tls" && port == 853
 				httpsBootstrap := kind == "https" && port == 443 && server["path"] == "/dns-query" && tls["enabled"] == true && tls["insecure"] != true
-				if server["tag"] != "raah-bootstrap" || server["server"] != "1.1.1.1" ||
+				if server["tag"] != bootstrapDNS || server["server"] != "1.1.1.1" ||
 					tls["server_name"] != "cloudflare-dns.com" || (!legacyBootstrap && !httpsBootstrap) {
 					return true
 				}
@@ -135,16 +148,19 @@ func directRouting(config map[string]any) bool {
 }
 
 func managedTun(config map[string]any) bool {
+	return managedTunInbound(config) != nil
+}
+
+func managedTunInbound(config map[string]any) map[string]any {
 	values, _ := config["inbounds"].([]any)
-	count := 0
+	var inbound map[string]any
 	for _, value := range values {
 		node, ok := value.(map[string]any)
 		if !ok || node["type"] != "tun" {
 			continue
 		}
-		count++
-		if node["tag"] != "raah-tun" || node["interface_name"] != "Raah" || node["auto_route"] != true {
-			return false
+		if inbound != nil || node["tag"] != "raah-tun" || node["interface_name"] != "Raah" || node["auto_route"] != true {
+			return nil
 		}
 		addresses, _ := node["address"].([]any)
 		v4, v6 := false, false
@@ -157,8 +173,9 @@ func managedTun(config map[string]any) bool {
 			}
 		}
 		if !v4 || !v6 {
-			return false
+			return nil
 		}
+		inbound = node
 	}
-	return count == 1
+	return inbound
 }

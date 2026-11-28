@@ -50,6 +50,6 @@ WebSocket, HTTP/2, gRPC, and Reality/TLS are transport or security options. Use 
 
 Raah accepts an outbound, a collection of `outbounds` or `endpoints`, or an advanced configuration. Raah creates the TUN interface and reserves `raah-*` tags. It places app routing, DNS interception, IPv6 handling, and split-routing decisions before imported rules. Compatible DNS and route settings are retained and can take precedence over the app's default DNS selection.
 
-Advanced JSON can define inbound listeners, direct routes, and endpoint state. Review configurations from trusted sources before connecting. WFP protection independently validates full-tunnel behavior. The [sing-box 1.14.4 source](https://github.com/SagerNet/sing-box/tree/v1.14.4) defines the pinned schema. Newer fields may appear in the [live configuration reference](https://sing-box.sagernet.org/configuration/).
+Strict routing sends imported DNS through a tunnel outbound and removes DNS client-subnet hints. Bootstrap lookups are for connecting to the VPN infrastructure. Profiles with direct routes or local DNS require turning off Strict routing. Explicit app, LAN, and country exclusions use the direct network. Review configurations from trusted sources. The [sing-box 1.14.4 source](https://github.com/SagerNet/sing-box/tree/v1.14.4) defines the pinned schema.
 
 PPTP profiles use the Windows connection state. Real Delay, exit location, and automatic selection by measured delay are unavailable for PPTP profiles.

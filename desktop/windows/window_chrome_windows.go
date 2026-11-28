@@ -11,7 +11,7 @@ import (
 
 const (
 	// The compact dashboard dimensions are client-area logical pixels. Windows
-	// adds its native frame; settings can still use resize or maximize.
+	// adds its native frame; the window can still be resized.
 	compactClientWidth  = 368
 	compactClientHeight = 296
 	minimumClientWidth  = 338
@@ -65,9 +65,16 @@ func configureCompactWindow(window webview2.WebView) {
 	installCustomCaption(window)
 	dpi := windowDPI(hwnd)
 	minimumWidth, minimumHeight := outerWindowSize(hwnd, minimumClientWidth, minimumClientHeight, dpi)
-	// HintMin takes outer physical pixels and preserves WS_THICKFRAME and
-	// WS_MAXIMIZEBOX. HintFixed would remove those native controls.
+	// Keep the resize frame and remove the system maximize controls.
 	window.SetSize(minimumWidth, minimumHeight, webview2.HintMin)
+	styleIndex := ^uintptr(15) // GWL_STYLE
+	style, _, _ := user32.NewProc("GetWindowLongW").Call(hwnd, styleIndex)
+	const maximizeBox = uintptr(0x00010000) // WS_MAXIMIZEBOX
+	_, _, _ = user32.NewProc("SetWindowLongW").Call(hwnd, styleIndex, style&^maximizeBox)
+	menu, _, _ := user32.NewProc("GetSystemMenu").Call(hwnd, 0)
+	if menu != 0 {
+		_, _, _ = user32.NewProc("DeleteMenu").Call(menu, 0xf030, 0) // SC_MAXIMIZE, MF_BYCOMMAND
+	}
 	width, height := outerWindowSize(hwnd, compactClientWidth, compactClientHeight, dpi)
 	darkNativeTitleBar(hwnd)
 	flags := uintptr(0x0004 | 0x0010 | 0x0020) // no Z-order change/activation, refresh frame

@@ -10,7 +10,9 @@ import 'core/controller.dart';
 import 'core/models.dart';
 import 'core/profile_importer.dart';
 import 'core/qr_import.dart';
+import 'core/shared_entry.dart';
 import 'ui/details.dart';
+import 'ui/share_entry.dart';
 import 'ui/subscriptions.dart';
 import 'ui/latency_badge.dart';
 import 'ui/widgets.dart';
@@ -164,6 +166,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     if (vpn.ready &&
         vpn.bootError == null &&
         vpn.status.state == 'disconnected' &&
+        !vpn.status.trafficBlocked &&
         !vpn.preview) {
       _publicIp ??= vpn.readPublicIp();
     } else {
@@ -903,6 +906,9 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     exitCountryCode: vpn.exitCountryCode,
     exitIpAddress: vpn.exitIpAddress,
     publicIp: _publicIp,
+    onReleaseNetwork: vpn.status.trafficBlocked && !connected && !vpn.busy
+        ? () => act(vpn.disconnect)
+        : null,
     onPower: !vpn.ready || (vpn.busy && !vpn.status.isConnecting && !connected)
         ? null
         : toggleConnection,
@@ -1103,22 +1109,32 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
               ],
               if (actions)
                 PopupMenuButton<String>(
-                  enabled: !locked,
                   tooltip: 'Profile options',
                   onSelected: (v) => profileAction(v, p),
                   itemBuilder: (_) => [
-                    const PopupMenuItem(
+                    PopupMenuItem(
                       value: 'edit',
-                      child: Text('Edit profile'),
+                      enabled: !locked,
+                      child: const Text('Edit profile'),
                     ),
-                    const PopupMenuItem(value: 'rename', child: Text('Rename')),
+                    PopupMenuItem(
+                      value: 'rename',
+                      enabled: !locked,
+                      child: const Text('Rename'),
+                    ),
                     const PopupMenuItem(
+                      value: 'share',
+                      child: Text('Share profile'),
+                    ),
+                    PopupMenuItem(
                       value: 'export',
-                      child: Text('Copy configuration'),
+                      enabled: !locked,
+                      child: const Text('Copy configuration'),
                     ),
-                    const PopupMenuItem(
+                    PopupMenuItem(
                       value: 'delete',
-                      child: Text(
+                      enabled: !locked,
+                      child: const Text(
                         'Delete profile',
                         style: TextStyle(color: Colors.red),
                       ),
@@ -1198,10 +1214,14 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
       context: context,
       builder: (_) => ImportDialog(vpn: vpn, initialText: initialText),
     );
-    if (result == true && mounted) toast('Profile added.');
+    if (result == true && mounted) toast('Import complete.');
   }
 
   Future<void> profileAction(String choice, VpnProfile p) async {
+    if (choice == 'share') {
+      await showShareEntry(context, SharedEntry.profile(p));
+      return;
+    }
     if (choice == 'edit') {
       final saved = await showDialog<bool>(
         context: context,
@@ -1308,12 +1328,12 @@ class _ImportDialogState extends State<ImportDialog> {
       );
       if (result == null) return;
       final bytes = result.files.single.bytes;
-      if (bytes == null || bytes.length > 1024 * 1024) {
+      if (bytes == null || bytes.length > SharedEntry.maxFileBytes) {
         throw const FormatException();
       }
       if (!mounted) return;
       input.text = utf8.decode(bytes);
-      if (name.text.isEmpty) {
+      if (name.text.isEmpty && SharedEntry.tryParse(input.text) == null) {
         name.text = result.files.single.name.replaceAll(
           RegExp(r'\.(json|txt|conf|ovpn)$', caseSensitive: false),
           '',

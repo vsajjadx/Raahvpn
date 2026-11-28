@@ -309,3 +309,29 @@ func TestSubscriptionOptionalMetadataDoesNotHideProfiles(t *testing.T) {
 		})
 	}
 }
+
+func TestTimeZoneSettingsUsesFixedSystemPage(t *testing.T) {
+	h := testHost(t, &fakeBackend{})
+	calls := 0
+	h.openTimeZoneSettings = func() error {
+		calls++
+		return nil
+	}
+	for _, args := range []string{`{}`, `{"page":"https://example.org"}`} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, bridgeRequest(h, `{"method":"openTimeZoneSettings","args":`+args+`}`))
+		var result envelope
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case args == `{}` && result.Error != nil:
+			t.Fatalf("expected settings to open: %+v", result.Error)
+		case args != `{}` && (result.Error == nil || result.Error.Code != "INVALID_INPUT"):
+			t.Fatal("the page may not supply a settings URL")
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("expected a single settings launch, got %d", calls)
+	}
+}

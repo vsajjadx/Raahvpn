@@ -68,13 +68,10 @@ func main() {
 	writer := json.NewEncoder(os.Stdout)
 	emit := func(value any) { writerMu.Lock(); defer writerMu.Unlock(); _ = writer.Encode(value) }
 	engine.OnStatus = func(status Status) {
-		wasConnected := status.State == "connected"
 		if status.State == "connected" || status.State == "disconnected" || status.State == "error" {
 			if err := protection.TunnelChanged(status.State == "connected"); err != nil {
-				status = Status{State: "error", Message: "Could not update tunnel protection. The connection is stopping."}
-				if wasConnected {
-					go engine.Disconnect()
-				}
+				status.State = "error"
+				status.Message = "Could not update tunnel protection. The connection is stopping."
 			}
 		}
 		emit(map[string]any{"event": "status", "data": status})
@@ -96,7 +93,7 @@ func main() {
 				return Status{State: "error", Message: protection.Failure()}, nil
 			}
 			return status, nil
-		case "connect":
+		case "connect", "replaceActive":
 			var value ConnectArgs
 			if json.Unmarshal(args, &value) != nil {
 				return nil, errors.New("Invalid connection parameters.")
@@ -112,10 +109,21 @@ func main() {
 					return nil, errors.New("Could not prepare network protection. Check its status in Settings.")
 				}
 			}
-			status, err := engine.Connect(context.Background(), value)
+			start := engine.Connect
+			if req.Method == "replaceActive" {
+				start = engine.Replace
+			}
+			status, err := start(context.Background(), value)
 			if status.State == "connected" && protection.Failure() != "" {
-				_, _ = engine.Disconnect()
-				return engine.Status(), errors.New("Could not confirm tunnel protection. The connection stopped.")
+				stopped, _, _ := engine.stop(true)
+				stopped.State = "error"
+				stopped.Message = "Could not confirm tunnel protection. The connection stopped."
+				return stopped, nil
+			}
+			if err != nil && (status.TrafficBlocked || req.Method == "replaceActive") {
+				status.State = "error"
+				status.Message = err.Error()
+				return status, nil
 			}
 			return status, err
 		case "probeLatency":
@@ -125,7 +133,11 @@ func main() {
 			}
 			return engine.ProbeLatency(context.Background(), value), nil
 		case "disconnect":
-			return engine.Disconnect()
+			status, err := engine.Disconnect()
+			if status.TrafficBlocked {
+				return status, nil
+			}
+			return status, err
 		case "listApps":
 			return []any{}, nil
 		case "secureRead":

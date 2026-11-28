@@ -10,6 +10,27 @@ import 'package:raah/core/latency.dart';
 import 'package:raah/ui/latency_badge.dart';
 
 void main() {
+  testWidgets('blocked routing offers an explicit network release', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    final runtime = _BlockedUiTunnel();
+    final vpn = VpnController(runtime: runtime, publicIpProbe: () async => null);
+    await vpn.initialize();
+    await tester.pumpWidget(RaahApp(controller: vpn));
+    await tester.pumpAndSettle();
+    expect(find.text('Traffic blocked'), findsOneWidget);
+    final release = find.text('Allow internet without VPN').hitTestable();
+    expect(release, findsOneWidget);
+    await tester.tap(release);
+    await tester.pumpAndSettle();
+    expect(runtime.released, isTrue);
+    expect(find.text('Allow internet without VPN'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    vpn.dispose();
+  });
+
   testWidgets(
     'Android shows active tunnel separately from failed HTTPS and allows retest',
     (tester) async {
@@ -119,4 +140,19 @@ class _UiTunnel extends PreviewVpnRuntime {
     required String appsMode,
     required List<String> packages,
   }) async => VpnStatus(state: 'connected', startedAt: DateTime.now());
+}
+
+class _BlockedUiTunnel extends _UiTunnel {
+  bool released = false;
+
+  @override
+  Future<VpnStatus> status() async => released
+      ? const VpnStatus(state: 'disconnected')
+      : const VpnStatus(state: 'error', trafficBlocked: true);
+
+  @override
+  Future<VpnStatus> disconnect() async {
+    released = true;
+    return const VpnStatus(state: 'disconnected');
+  }
 }

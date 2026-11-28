@@ -87,13 +87,12 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            VpnRuntime.cancel()
             disconnect()
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_BOOT_RESTORE &&
             (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !runCatching { isAlwaysOn }.getOrDefault(false))) {
-            if (server != null || restorationQueued) return START_STICKY
+            if (server != null || tunnel != null || restorationQueued) return START_STICKY
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -101,8 +100,10 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             (restorationQueued || request?.let { VpnRuntime.isCurrent(it) } == true)) return START_STICKY
         val fromTile = intent?.action == ACTION_TILE_CONNECT
         val tileGeneration = intent?.getLongExtra(EXTRA_TILE_GENERATION, -1L) ?: -1L
-        if (fromTile && !VpnRuntime.isGeneration(tileGeneration)) { stopSelf(startId); return START_NOT_STICKY }
         val next = VpnRuntime.pending?.takeIf { intent?.action == ACTION_CONNECT && VpnRuntime.isCurrent(it) }
+        // A retained TUN can only be released explicitly or handed off to a new connection.
+        if (next == null && tunnel != null) return START_STICKY
+        if (fromTile && !VpnRuntime.isGeneration(tileGeneration)) { stopSelf(startId); return START_NOT_STICKY }
         if (next == null && (!getSystemService(UserManager::class.java).isUserUnlocked ||
             !(if (fromTile) QuickSettingsProfiles.exists(this) else RuntimeProfileStore(this).exists()) ||
             !runCatching { prepare(this) == null }.getOrDefault(false))) {
@@ -114,14 +115,13 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         try {
             showForeground("Starting VPN tunnel…")
         } catch (_: Exception) {
-            VpnRuntime.cancel()
-            VpnRuntime.publish("error", "Could not show the VPN service notification.")
-            stopSelf()
-            return START_NOT_STICKY
+            val token = VpnRuntime.cancel()
+            runtimeGeneration = token
+            reportStartupFailure(token, "Could not show the VPN service notification.")
+            return if (tunnel != null) START_STICKY else START_NOT_STICKY
         }
         if (next != null) {
-            armStartupTimeout(next.generation)
-            worker.execute { connect(next) }
+            startConnection(next)
         } else {
             val token = if (fromTile) tileGeneration else VpnRuntime.beginRestoration()
             runtimeGeneration = token
@@ -131,46 +131,82 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 try {
                     val stored = (if (fromTile) QuickSettingsProfiles.load(this) else RuntimeProfileStore(this).load()) ?: error("No encrypted restart profile")
                     val restored = VpnRuntime.finishRestoration(token, stored, externalStart = fromTile)
-                    if (restored != null) { request = restored; connect(restored) } else finishStop()
+                    if (restored != null) { request = restored; connect(restored) } else finishStop(token)
                 } catch (_: Exception) {
                     if (VpnRuntime.isGeneration(token)) {
                         runCatching { RuntimeProfileStore(this).clear() }
                         if (fromTile) runCatching { QuickSettingsProfiles.clear(this) }
                         VpnRuntime.publishIfGeneration(token, "error", "Could not restore the saved VPN profile.")
                     }
-                    finishStop()
+                    finishStop(token)
                 } finally { restorationQueued = false }
             }
         }
         return START_STICKY
     }
 
+    fun retryRetained(next: VpnRuntime.Request): Boolean {
+        if (instance !== this || !foreground || server != null || tunnel == null || !VpnRuntime.isCurrent(next) ||
+            !runCatching { prepare(this) == null }.getOrDefault(false)) return false
+        VpnRuntime.pending = null
+        request = next
+        runtimeGeneration = next.generation
+        runCatching { showForeground("Retrying VPN tunnel…") }
+        startConnection(next)
+        return true
+    }
+
+    private fun startConnection(next: VpnRuntime.Request) {
+        armStartupTimeout(next.generation)
+        worker.execute { connect(next) }
+    }
+
     fun replaceActive(config: String, mode: String, packages: List<String>): Boolean {
         val active = request ?: return false
         if (instance !== this || !foreground || server == null || tunnel == null ||
+            active.mode != mode || (mode != "all" && active.packages.toSet() != packages.toSet()) ||
             !runCatching { prepare(this) == null }.getOrDefault(false)) return false
+        val previousStatus = VpnRuntime.status()
         val next = VpnRuntime.beginReplacement(active, config, mode, packages) ?: return false
         request = next
         runtimeGeneration = next.generation
         armStartupTimeout(next.generation)
-        worker.execute { connect(next, replacing = true) }
+        worker.execute { connect(next, active, previousStatus) }
         return true
     }
 
     private fun armStartupTimeout(token: Long) {
         startupTimeout?.let { main.removeCallbacks(it) }
         startupTimeout = Runnable {
-            if (VpnRuntime.isGeneration(token) && VpnRuntime.status()["state"] == "connecting") {
-                disconnect("VPN startup timed out. Check your network and configuration.", forgetProfile = false)
+            val timedOut = VpnRuntime.cancelStartupIfConnecting(token) ?: return@Runnable
+            runtimeGeneration = timedOut
+            interruptCore()
+            worker.execute {
+                closeCore(keepTunnel = true)
+                reportStartupFailure(timedOut, "VPN startup timed out. Check your network and configuration.")
             }
         }.also { main.postDelayed(it, 45_000) }
     }
 
-    private fun connect(next: VpnRuntime.Request, replacing: Boolean = false) {
+    private fun connect(next: VpnRuntime.Request, previous: VpnRuntime.Request? = null,
+        previousStatus: Map<String, Any> = emptyMap()) {
         if (!VpnRuntime.isCurrent(next)) return
+        var previousCoreActive = previous != null
+        fun fail(message: String) {
+            if (previousCoreActive && previous != null && VpnRuntime.isCurrent(next)) {
+                request = VpnRuntime.Request(next.generation, previous.config, previous.mode, previous.packages,
+                    previous.externalStart, previous.rememberForTile, previous.tileRevision)
+                latencySession = latencySession?.let {
+                    LatencyProbe.Session(next.generation, it.port, it.secret, it.target)
+                }
+                if (VpnRuntime.publishReplacementRejection(next, previousStatus, message)) return
+            }
+            closeCore(keepTunnel = true)
+            reportStartupFailure(next.generation, message)
+        }
         var failure = "Could not initialize the VPN engine."
         try {
-            if (!replacing) closeCore()
+            if (previous == null) closeCore(keepTunnel = true)
             CoreSetup.ensure(this)
             failure = "The VPN configuration is invalid or unsupported."
             val protectedConfig = CoreSetup.withProtectedSockets(next.config)
@@ -181,26 +217,30 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }.getOrNull()
             val coreConfig = prepared?.first ?: protectedConfig
             var probeSession = prepared?.second
-            if (replacing) {
+            if (previous != null) {
                 if (!VpnRuntime.isCurrent(next)) return
                 // Android owns the original descriptor while libbox owns its duplicate.
+                previousCoreActive = false
                 closeCore(keepTunnel = true)
             } else {
                 failure = "Could not save the encrypted restart profile."
                 if (!VpnRuntime.storeIfCurrent(this, next)) return
             }
             if (!VpnRuntime.isCurrent(next)) return
-            val previousTunnel = tunnel
             failure = "Could not start the VPN tunnel. Check your network and configuration."
             val core = Libbox.newCommandServer(this, this)
             server = core
+            check(VpnRuntime.isCurrent(next)) { "Cancelled" }
             core.start()
             fun startCore(config: String) {
+                check(VpnRuntime.isCurrent(next)) { "Cancelled" }
+                val previousTunnel = tunnel
                 core.startOrReloadService(config, OverrideOptions().apply {
                     autoRedirect = false
                     if (next.mode == "include") includePackage = Strings(next.packages.iterator())
                     if (next.mode == "exclude") excludePackage = Strings(next.packages.iterator())
                 })
+                check(tunnel != null && tunnel !== previousTunnel) { "TUN descriptor missing" }
             }
             try {
                 startCore(coreConfig)
@@ -210,58 +250,63 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 // Retry the original profile without the optional controller in that case.
                 probeSession = null
                 core.closeService()
-                if (!replacing) closeTunnel()
                 startCore(protectedConfig)
             }
-            check(tunnel != null && tunnel !== previousTunnel) { "TUN descriptor missing" }
-            if (replacing) {
+            if (previous != null) {
                 failure = "Could not save the encrypted restart profile."
                 if (!VpnRuntime.storeIfCurrent(this, next)) return
             }
             latencySession = probeSession
             if (!VpnRuntime.isCurrent(next)) {
-                closeCore()
-                finishStop(next.generation)
+                closeCore(keepTunnel = true)
                 return
             }
-            startupTimeout?.let { main.removeCallbacks(it) }
-            startupTimeout = null
             showForeground("VPN tunnel active")
             if (!VpnRuntime.publishIfCurrent(next, "connected", "VPN tunnel active. Test HTTPS to verify internet access.", System.currentTimeMillis())) {
-                closeCore()
-                finishStop(next.generation)
+                closeCore(keepTunnel = true)
             } else if (next.rememberForTile) {
                 QuickSettingsProfiles.remember(this, next)
                 RaahVpnTileService.requestUpdate(this)
             }
         } catch (_: Exception) {
             // Native errors may contain server credentials. Only fixed messages cross the bridge.
-            closeCore()
-            VpnRuntime.publishIfGeneration(next.generation, "error", failure)
-            finishStop(next.generation)
+            fail(failure)
         } catch (_: LinkageError) {
-            closeCore()
-            VpnRuntime.publishIfGeneration(next.generation, "error", "The VPN engine is unavailable or incompatible.")
-            finishStop(next.generation)
+            fail("The VPN engine is unavailable or incompatible.")
         }
     }
 
-    fun disconnect(error: String? = null, forgetProfile: Boolean = true) {
+    private fun reportStartupFailure(token: Long, message: String) {
+        val trafficBlocked = tunnel != null
+        if (!VpnRuntime.publishStartupFailure(token, message, trafficBlocked)) return
+        if (trafficBlocked) {
+            main.post {
+                if (VpnRuntime.isGeneration(token)) {
+                    runCatching { showForeground("VPN failed. Captured traffic is blocked.", trafficBlocked = true) }
+                }
+            }
+        } else finishStop(token)
+    }
+
+    fun disconnect(error: String? = null) {
         val stopGeneration = VpnRuntime.cancel()
-        val cleanupFailed = forgetProfile && runCatching { RuntimeProfileStore(this).clear() }.isFailure
+        val cleanupFailed = runCatching { RuntimeProfileStore(this).clear() }.isFailure
         val finalError = error ?: if (cleanupFailed) "Could not remove the saved restart profile." else null
         VpnRuntime.publishIfGeneration(stopGeneration, "disconnecting", "Stopping VPN tunnel…")
-        // Go's CloseService interrupts in-progress handshakes before waiting on its lifecycle lock.
-        // Run it outside the startup queue so a cancelled startup cannot keep the TUN alive.
-        server?.let { core ->
-            Thread({ runCatching { core.closeService() } }, "raah-vpn-cancel").start()
-        }
+        interruptCore()
         runCatching {
             worker.execute {
                 closeCore()
                 VpnRuntime.publishIfGeneration(stopGeneration, if (finalError == null) "disconnected" else "error", finalError)
                 finishStop(stopGeneration)
             }
+        }
+    }
+
+    private fun interruptCore() {
+        // CloseService cancels in-progress handshakes before waiting on Go's lifecycle lock.
+        server?.let { core ->
+            Thread({ runCatching { core.closeService() } }, "raah-vpn-cancel").start()
         }
     }
 
@@ -281,15 +326,17 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         runCatching { descriptor?.close() }
     }
 
-    private fun finishStop(expectedGeneration: Long? = runtimeGeneration) {
-        if (expectedGeneration != null && !VpnRuntime.isGeneration(expectedGeneration)) return
-        startupTimeout?.let { main.removeCallbacks(it) }
-        startupTimeout = null
-        if (foreground) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            foreground = false
+    private fun finishStop(expectedGeneration: Long) {
+        main.post {
+            if (!VpnRuntime.isGeneration(expectedGeneration)) return@post
+            startupTimeout?.let { main.removeCallbacks(it) }
+            startupTimeout = null
+            if (foreground) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                foreground = false
+            }
+            stopSelf()
         }
-        stopSelf()
     }
 
     override fun onRevoke() {
@@ -305,19 +352,24 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val destroyedGeneration = runtimeGeneration?.let { VpnRuntime.cancelIfGeneration(it) }
         startupTimeout?.let { main.removeCallbacks(it) }
         startupTimeout = null
-        server?.let { core ->
-            Thread({ runCatching { core.closeService() } }, "raah-vpn-destroy").start()
-        }
+        interruptCore()
         worker.execute {
             closeCore()
-            if (destroyedGeneration != null && VpnRuntime.status()["state"] != "error")
-                VpnRuntime.publishIfGeneration(destroyedGeneration, "disconnected")
+            if (destroyedGeneration != null) {
+                val status = VpnRuntime.status()
+                if (status["trafficBlocked"] == true) {
+                    VpnRuntime.publishStartupFailure(destroyedGeneration,
+                        "Android ended the VPN service. Check your system VPN protection settings.", trafficBlocked = false)
+                } else if (status["state"] != "error") {
+                    VpnRuntime.publishIfGeneration(destroyedGeneration, "disconnected")
+                }
+            }
         }
         worker.shutdown()
         super.onDestroy()
     }
 
-    private fun showForeground(text: String) {
+    private fun showForeground(text: String, trafficBlocked: Boolean = false) {
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
         val stop = PendingIntent.getService(this, 1, Intent(this, RaahVpnService::class.java).setAction(ACTION_STOP), flags)
@@ -330,7 +382,7 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             .setContentIntent(open)
             .setOngoing(true)
             .setCategory(AndroidNotification.CATEGORY_SERVICE)
-            .addAction(AndroidNotification.Action.Builder(null, "Disconnect", stop).build())
+            .addAction(AndroidNotification.Action.Builder(null, if (trafficBlocked) "Release network" else "Disconnect", stop).build())
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -351,6 +403,8 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         check(options.autoRoute) { "Full tunnel requires auto_route" }
         if (options.dnsMode?.value != Libbox.DNSModeDisabled) {
             val dns = options.dnsServerAddress
+            // With no VPN DNS servers, Android can inherit the physical network's resolver.
+            check(dns.hasNext()) { "VPN DNS server missing" }
             while (dns.hasNext()) builder.addDnsServer(dns.next())
         }
         // Core computes non-overlapping ranges, including excluded subnets, for every API level.
@@ -366,6 +420,7 @@ class RaahVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             "exclude" -> active.packages.forEach { builder.addDisallowedApplication(it) }
         }
         // No allowBypass()/allowFamily(): an unconfigured IP family remains blocked by Android.
+        check(VpnRuntime.isCurrent(active)) { "Cancelled" }
         val descriptor = builder.establish() ?: error("VPN revoked")
         val previous = tunnel
         tunnel = descriptor

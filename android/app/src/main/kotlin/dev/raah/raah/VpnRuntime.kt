@@ -64,6 +64,8 @@ object VpnRuntime {
         return token
     }
     @Synchronized fun cancelIfGeneration(token: Long): Long? = if (isGeneration(token)) cancel() else null
+    @Synchronized fun cancelStartupIfConnecting(token: Long): Long? =
+        if (isGeneration(token) && current["state"] == "connecting") cancel() else null
     @Synchronized fun publishIfGeneration(token: Long, state: String, message: String? = null): Boolean {
         if (!isGeneration(token)) return false
         publish(state, message)
@@ -76,14 +78,32 @@ object VpnRuntime {
         return true
     }
 
+    @Synchronized fun publishReplacementRejection(request: Request, previous: Map<String, Any>, message: String): Boolean {
+        if (!isCurrent(request)) return false
+        publishSnapshot(previous + ("replacementError" to message))
+        return true
+    }
+
+    @Synchronized fun publishStartupFailure(token: Long, message: String, trafficBlocked: Boolean): Boolean {
+        if (!isGeneration(token)) return false
+        val status = mutableMapOf<String, Any>("state" to "error", "message" to message)
+        if (trafficBlocked) status["trafficBlocked"] = true
+        publishSnapshot(status)
+        return true
+    }
+
     @Synchronized fun publish(state: String, message: String? = null, startedAt: Long? = null,
         externalStart: Boolean = false, externalStartId: Long = 0) {
         val next = mutableMapOf<String, Any>("state" to state)
         message?.let { next["message"] = it }
         startedAt?.let { next["startedAt"] = it }
         if (externalStart) { next["externalStart"] = true; next["externalStartId"] = externalStartId }
-        current = next.toMap()
-        val snapshot = current
+        publishSnapshot(next)
+    }
+
+    private fun publishSnapshot(next: Map<String, Any>) {
+        val snapshot = next.toMap()
+        current = snapshot
         main.post {
             // A queued UI callback must not resurrect a cancelled connection.
             if (current === snapshot) {

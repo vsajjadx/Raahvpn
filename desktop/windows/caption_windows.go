@@ -124,6 +124,10 @@ func captionWindowProc(hwnd, msg, wParam, lParam, id, ref uintptr) uintptr {
 		return captionDefault(hwnd, msg, wParam, lParam)
 	}
 	switch msg {
+	case 0x0112: // WM_SYSCOMMAND
+		if wParam&0xfff0 == 0xf030 { // SC_MAXIMIZE
+			return 0
+		}
 	case 0x0083: // WM_NCCALCSIZE: both forms begin with their new client RECT.
 		result := captionDefault(hwnd, msg, wParam, lParam)
 		if lParam != 0 {
@@ -233,7 +237,7 @@ func captionWindowProc(hwnd, msg, wParam, lParam, id, ref uintptr) uintptr {
 }
 
 func captionButton(hit int32) bool {
-	return hit == hitMinimize || hit == hitMaximize || hit == hitClose
+	return hit == hitMinimize || hit == hitClose
 }
 
 func (s *nativeCaption) geometry() (captionGeometry, captionRect, bool) {
@@ -284,13 +288,7 @@ func (s *nativeCaption) updateHover(hit int32) {
 
 func (s *nativeCaption) command(hit int32) {
 	command := uintptr(0xf020) // SC_MINIMIZE
-	if hit == hitMaximize {
-		zoomed, _, _ := user32.NewProc("IsZoomed").Call(s.hwnd)
-		command = 0xf030 // SC_MAXIMIZE
-		if zoomed != 0 {
-			command = 0xf120
-		} // SC_RESTORE
-	} else if hit == hitClose {
+	if hit == hitClose {
 		command = 0xf060
 	} // SC_CLOSE -> existing WM_CLOSE path
 	_, _, _ = user32.NewProc("PostMessageW").Call(s.hwnd, 0x0112, command, 0)
@@ -339,7 +337,7 @@ func (s *nativeCaption) paint() {
 	for _, button := range []struct {
 		rect captionRect
 		hit  int32
-	}{{g.minimize, hitMinimize}, {g.maximize, hitMaximize}, {g.close, hitClose}} {
+	}{{g.minimize, hitMinimize}, {g.close, hitClose}} {
 		if s.hover == button.hit {
 			color := captionColor(0x1c, 0x29, 0x36)
 			if button.hit == hitClose {
@@ -394,24 +392,9 @@ func (s *nativeCaption) drawButton(dc uintptr, rect captionRect, hit int32, dpi 
 		_, _, _ = captionGDI.NewProc("MoveToEx").Call(dc, uintptr(x1), uintptr(y1), 0)
 		_, _, _ = captionGDI.NewProc("LineTo").Call(dc, uintptr(x2), uintptr(y2))
 	}
-	box := func(left, top, right, bottom int32) {
-		line(left, top, right, top)
-		line(right, top, right, bottom)
-		line(right, bottom, left, bottom)
-		line(left, bottom, left, top)
-	}
 	switch hit {
 	case hitMinimize:
 		line(centerX-half, centerY+physicalPixels(2, dpi), centerX+half, centerY+physicalPixels(2, dpi))
-	case hitMaximize:
-		zoomed, _, _ := user32.NewProc("IsZoomed").Call(s.hwnd)
-		if zoomed != 0 {
-			offset := physicalPixels(2, dpi)
-			box(centerX-half+offset, centerY-half, centerX+half, centerY+half-offset)
-			box(centerX-half, centerY-half+offset, centerX+half-offset, centerY+half)
-		} else {
-			box(centerX-half, centerY-half, centerX+half, centerY+half)
-		}
 	case hitClose:
 		line(centerX-half, centerY-half, centerX+half, centerY+half)
 		line(centerX+half, centerY-half, centerX-half, centerY+half)

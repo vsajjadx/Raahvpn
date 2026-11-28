@@ -27,6 +27,7 @@ const engineVersion = "1.14.4"
 type Engine struct {
 	mu            sync.Mutex
 	eventMu       sync.Mutex
+	stopMu        sync.Mutex
 	core          string
 	protection    func() bool
 	current       Status
@@ -36,9 +37,12 @@ type Engine struct {
 	cancel        context.CancelFunc
 	directory     string
 	done          chan struct{}
+	startDone     chan struct{}
+	sessionGuard  *sessionProtection
 	appsMode      string
 	directBypass  bool
 	closed        bool
+	stopping      bool
 	latency       *latencySession
 	pptp          *pptpSession
 	pptpProbe     sync.Once
@@ -87,9 +91,15 @@ func (e *Engine) publish(generation uint64, status Status) bool {
 	defer e.eventMu.Unlock()
 	e.mu.Lock()
 	owned := e.process != nil || (e.pptp != nil && e.pptp.ctx.Err() == nil)
-	if e.closed || e.generation != generation || (status.State == "connected" && !connectionReady(e.current.State, owned, e.done)) {
+	if e.generation != generation || (e.closed && status.State != "disconnecting" && status.State != "disconnected") ||
+		(status.State == "connected" && !connectionReady(e.current.State, owned, e.done)) {
 		e.mu.Unlock()
 		return false
+	}
+	if e.sessionGuard != nil && (status.State == "error" || status.State == "disconnected") {
+		status.TrafficBlocked = true
+		// A failed core must not leave an allowance for its former interface.
+		_ = e.sessionGuard.setTunnel(0)
 	}
 	e.current = status
 	callback := e.OnStatus
@@ -104,6 +114,14 @@ func (e *Engine) fail(g uint64, message string) error {
 	return errors.New(message)
 }
 func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) {
+	return e.connect(ctx, args, false)
+}
+
+func (e *Engine) Replace(ctx context.Context, args ConnectArgs) (Status, error) {
+	return e.connect(ctx, args, true)
+}
+
+func (e *Engine) connect(ctx context.Context, args ConnectArgs, replacing bool) (Status, error) {
 	if args.AppsMode == "" {
 		args.AppsMode = "all"
 	}
@@ -119,49 +137,105 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 	}
 	protected := e.protection != nil && e.protection()
 	settings, pptp, err := parsePPTPConfig(config, args.AppsMode, args.Packages, protected)
+	var hasDirectRoutes, useSessionGuard bool
 	if pptp {
 		if err != nil {
 			return e.Status(), err
 		}
-		return e.connectPPTP(ctx, settings)
+	} else {
+		if protected && args.AppsMode != "all" {
+			return e.Status(), errors.New("Select All apps to use persistent network protection.")
+		}
+		inbound := managedTunInbound(config)
+		if inbound == nil {
+			return e.Status(), errors.New("Invalid Raah-managed tunnel configuration.")
+		}
+		if unsafeEngineConfig(config) {
+			return e.Status(), errors.New("Configurations cannot run external executables.")
+		}
+		hasDirectRoutes = directRouting(config)
+		if protected && hasDirectRoutes {
+			return e.Status(), errors.New("Use a full tunnel without direct routes for persistent network protection.")
+		}
+		useSessionGuard = inbound["strict_route"] == true && args.AppsMode == "all" && !hasDirectRoutes
 	}
-	if protected && args.AppsMode != "all" {
-		return e.Status(), errors.New("Select All apps to use persistent network protection.")
+	var replacementGeneration *uint64
+	e.mu.Lock()
+	status := e.current
+	pptpTransition := (replacing && (e.pptp != nil || (pptp && status.State == "connected"))) ||
+		(pptp && e.sessionGuard != nil)
+	e.mu.Unlock()
+	if pptpTransition {
+		return status, errors.New("Disconnect before switching to or from Windows PPTP.")
 	}
-	if !managedTun(config) {
-		return e.Status(), errors.New("Invalid Raah-managed tunnel configuration.")
+	if replacing {
+		status, generation, err := e.stop(true)
+		if err != nil {
+			return status, err
+		}
+		replacementGeneration = &generation
 	}
-	if unsafeEngineConfig(config) {
-		return e.Status(), errors.New("Configurations cannot run external executables.")
-	}
-	if protected && directRouting(config) {
-		return e.Status(), errors.New("Use a full tunnel without direct routes for persistent network protection.")
+	if pptp {
+		return e.connectPPTP(ctx, settings, replacementGeneration)
 	}
 	e.mu.Lock()
-	if e.closed || e.pptp != nil || e.current.State == "connecting" || e.current.State == "connected" || e.current.State == "disconnecting" {
+	if replacementGeneration != nil && e.generation != *replacementGeneration {
+		e.mu.Unlock()
+		return e.Status(), context.Canceled
+	}
+	if e.closed || e.stopping || e.pptp != nil || e.process != nil || e.current.State == "connecting" || e.current.State == "connected" || e.current.State == "disconnecting" {
 		e.mu.Unlock()
 		return e.Status(), errors.New("The engine is busy with another operation.")
+	}
+	if useSessionGuard {
+		if e.sessionGuard == nil {
+			e.sessionGuard, err = startSessionProtection(e.core)
+		} else {
+			err = e.sessionGuard.setTunnel(0)
+		}
+		if err != nil {
+			status := Status{
+				State:          "error",
+				Message:        "Could not apply Windows traffic protection. Check Windows Filtering Platform and run Raah as administrator.",
+				TrafficBlocked: e.sessionGuard != nil,
+			}
+			e.mu.Unlock()
+			return status, errors.New(status.Message)
+		}
+	} else if err := e.releaseSessionGuard(); err != nil {
+		status := e.current
+		e.mu.Unlock()
+		return status, err
 	}
 	e.generation++
 	g := e.generation
 	lifecycle, cancel := context.WithCancel(context.Background())
 	e.cancel = cancel
+	startDone := make(chan struct{})
+	e.startDone = startDone
 	e.appsMode = args.AppsMode
-	e.directBypass = directRouting(config)
+	e.directBypass = hasDirectRoutes
 	e.mu.Unlock()
+	defer close(startDone)
 	stopContext := context.AfterFunc(ctx, cancel)
 	defer stopContext()
-	e.publish(g, Status{State: "connecting", Message: "Starting the tunnel…"})
+	if !e.publish(g, Status{State: "connecting", Message: "Starting the tunnel…"}) {
+		return e.Status(), context.Canceled
+	}
 	succeeded := false
 	var directory string
 	var cmd *exec.Cmd
 	var owner *processJob
+	var processDone chan struct{}
 	defer func() {
 		if !succeeded {
 			cancel()
 			owner.Close()
 			if cmd != nil && cmd.Process != nil {
 				_ = cmd.Process.Kill()
+			}
+			if processDone != nil {
+				<-processDone
 			}
 			if directory != "" {
 				_ = os.RemoveAll(directory)
@@ -227,7 +301,7 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 	checkCancel()
 	if err != nil {
 		if lifecycle.Err() != nil {
-			return e.Status(), context.Canceled
+			return fail("The connection was canceled.")
 		}
 		if check.ProcessState == nil {
 			return fail(engineOperationFailure("Could not run the configuration check", err))
@@ -239,7 +313,7 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 		return fail("Configuration check failed. " + engineFailure(checkOutput.String(), code))
 	}
 	if lifecycle.Err() != nil {
-		return e.Status(), context.Canceled
+		return fail("The connection was canceled.")
 	}
 	cmd = exec.CommandContext(lifecycle, e.core, "run", "-c", configFile)
 	cmd.Dir = directory
@@ -268,6 +342,7 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 	e.job = owner
 	e.directory = directory
 	e.done = done
+	processDone = done
 	e.latency = &latencySession{ctx: lifecycle, port: port, secret: secret, target: latencyTarget(config)}
 	e.mu.Unlock()
 	go func() {
@@ -301,7 +376,12 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 	for {
 		select {
 		case <-lifecycle.Done():
-			return e.Status(), context.Canceled
+			select {
+			case <-done:
+				return fail(engineFailure(output.String(), cmd.ProcessState.ExitCode()))
+			default:
+				return fail("The connection was canceled.")
+			}
 		case <-done:
 			return fail(engineFailure(output.String(), cmd.ProcessState.ExitCode()))
 		case <-startupDeadline.C:
@@ -322,9 +402,30 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 			if v, _ := version["version"].(string); !strings.Contains(v, engineVersion) {
 				continue
 			}
+			if useSessionGuard {
+				luid, err := tunnelLUID("Raah")
+				if err != nil || luid == 0 {
+					return fail("The managed Windows tunnel adapter is unavailable.")
+				}
+				e.mu.Lock()
+				if e.generation != g || e.closed {
+					e.mu.Unlock()
+					return e.Status(), context.Canceled
+				}
+				err = e.sessionGuard.setTunnel(luid)
+				e.mu.Unlock()
+				if err != nil {
+					return fail("Could not authorize the protected Windows tunnel adapter.")
+				}
+			}
 			_ = os.Remove(configFile)
 			status := Status{State: "connected", StartedAt: time.Now().UnixMilli()}
 			if !e.publish(g, status) {
+				select {
+				case <-done:
+					return fail(engineFailure(output.String(), cmd.ProcessState.ExitCode()))
+				default:
+				}
 				return e.Status(), context.Canceled
 			}
 			succeeded = true
@@ -332,32 +433,52 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 		}
 	}
 }
+
+// Call with e.mu held.
+func (e *Engine) releaseSessionGuard() error {
+	if e.sessionGuard != nil {
+		if err := e.sessionGuard.close(); err != nil {
+			return errors.New("Could not release Windows traffic protection. Close Raah to restore network access.")
+		}
+		e.sessionGuard = nil
+	}
+	return nil
+}
+
 func (e *Engine) Disconnect() (Status, error) {
+	status, _, err := e.stop(false)
+	return status, err
+}
+
+func (e *Engine) stop(keepGuard bool) (Status, uint64, error) {
+	e.stopMu.Lock()
+	defer e.stopMu.Unlock()
 	e.mu.Lock()
+	e.stopping = true
+	defer func() {
+		e.mu.Lock()
+		e.stopping = false
+		e.mu.Unlock()
+	}()
 	if session := e.pptp; session != nil {
+		g := e.generation
 		e.mu.Unlock()
 		session.cancel()
 		select {
 		case <-session.done:
-			return e.Status(), nil
+			return e.Status(), g, nil
 		case <-time.After(10 * time.Second):
-			return e.Status(), errors.New("Windows is still disconnecting PPTP. Traffic remains protected while it stops.")
+			return e.Status(), g, errors.New("Windows is still disconnecting PPTP. Traffic remains protected while it stops.")
 		}
-	}
-	if e.current.State == "disconnecting" {
-		s := e.current
-		e.mu.Unlock()
-		return s, nil
 	}
 	e.generation++
 	g := e.generation
-	cancel, cmd, job, directory, done := e.cancel, e.process, e.job, e.directory, e.done
-	e.cancel = nil
-	e.process = nil
-	e.job = nil
-	e.directory = ""
-	e.done = nil
-	e.latency = nil
+	cancel, cmd, job, directory, done, startDone := e.cancel, e.process, e.job, e.directory, e.done, e.startDone
+	if e.sessionGuard != nil {
+		// Revoke the tunnel exception before starting teardown. A transaction
+		// failure leaves the same LUID scoped to the still-owned adapter.
+		_ = e.sessionGuard.setTunnel(0)
+	}
 	e.mu.Unlock()
 	e.publish(g, Status{State: "disconnecting", Message: "Stopping the tunnel…"})
 	if cancel != nil {
@@ -367,36 +488,55 @@ func (e *Engine) Disconnect() (Status, error) {
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			return e.Status(), e.fail(g, "Could not confirm the engine stopped. Check network protection.")
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for _, pending := range []chan struct{}{startDone, done} {
+		if pending != nil {
+			select {
+			case <-pending:
+			case <-timeout.C:
+				err := e.fail(g, "Could not confirm the engine stopped. Check network protection.")
+				return e.Status(), g, err
+			}
 		}
 	}
 	if directory != "" {
 		_ = os.RemoveAll(directory)
 	}
-	status := Status{State: "disconnected"}
-	e.publish(g, status)
-	return status, nil
+	e.mu.Lock()
+	e.cancel = nil
+	e.process = nil
+	e.job = nil
+	e.directory = ""
+	e.done = nil
+	e.startDone = nil
+	e.latency = nil
+	var releaseErr error
+	if !keepGuard {
+		releaseErr = e.releaseSessionGuard()
+	}
+	e.mu.Unlock()
+	if releaseErr != nil {
+		e.fail(g, releaseErr.Error())
+		return e.Status(), g, releaseErr
+	}
+	e.publish(g, Status{State: "disconnected"})
+	return e.Status(), g, nil
 }
+
 func (e *Engine) Close() {
 	e.mu.Lock()
-	if session := e.pptp; session != nil {
-		e.closed = true
-		e.mu.Unlock()
+	e.closed = true
+	session := e.pptp
+	e.mu.Unlock()
+	if session != nil {
 		session.cancel()
-		// Keep the dynamic guard alive on normal process shutdown until
-		// the RAS handle is gone. The RPC Disconnect has its own timeout.
+		// Keep the dynamic guard alive on normal process shutdown until the
+		// RAS handle is gone. The RPC Disconnect has its own timeout.
 		<-session.done
 		return
 	}
-	e.mu.Unlock()
 	_, _ = e.Disconnect()
-	e.mu.Lock()
-	e.closed = true
-	e.mu.Unlock()
 }
 
 func (e *Engine) ProbeLatency(ctx context.Context, args LatencyArgs) LatencyResult {

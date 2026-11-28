@@ -3,7 +3,8 @@ import 'dart:async';
 import 'host_environment.dart';
 import 'runtime_types.dart';
 
-class DesktopHostVpnRuntime implements VpnRuntime, ProtectionRuntime {
+class DesktopHostVpnRuntime
+    implements VpnRuntime, ProtectionRuntime, ActiveTunnelSwitchRuntime {
   final _events = StreamController<VpnStatus>.broadcast();
   Timer? _timer;
   bool _polling = false;
@@ -52,10 +53,24 @@ class DesktopHostVpnRuntime implements VpnRuntime, ProtectionRuntime {
     required String config,
     required String appsMode,
     required List<String> packages,
-  }) async {
+  }) => _startTunnel('connect', config, appsMode, packages);
+
+  @override
+  Future<VpnStatus> replaceActive({
+    required String config,
+    required String appsMode,
+    required List<String> packages,
+  }) => _startTunnel('replaceActive', config, appsMode, packages);
+
+  Future<VpnStatus> _startTunnel(
+    String method,
+    String config,
+    String appsMode,
+    List<String> packages,
+  ) async {
     final next = VpnStatus.fromMap(
       _map(
-        await callDesktopHost('connect', {
+        await callDesktopHost(method, {
           'config': config,
           'appsMode': appsMode,
           'packages': packages,

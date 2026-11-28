@@ -5,6 +5,7 @@ import 'config_builder.dart';
 import 'models.dart';
 import 'pptp.dart';
 import 'protocols.dart';
+import 'shared_entry.dart';
 import 'import_options.dart';
 import 'wireguard_importer.dart';
 import 'openvpn_importer.dart';
@@ -23,6 +24,14 @@ class ProfileImporter {
     final text = input.replaceFirst(RegExp(r'^\uFEFF'), '').trim();
     if (text.isEmpty) {
       throw const FormatException('The configuration is empty.');
+    }
+    final shared = SharedEntry.tryParse(text);
+    if (shared != null) {
+      final config = shared.profileConfig;
+      if (config == null) {
+        throw const FormatException('This Raah share contains a subscription.');
+      }
+      return [_raw(config, name: name ?? shared.name)];
     }
     if (text.length > 1024 * 1024) {
       throw const FormatException(
@@ -182,7 +191,11 @@ class ProfileImporter {
     final value = parsed.single;
     _validateEditorNodes(value.config);
     try {
-      ConfigBuilder.build(value, const VpnSettings(), platform: 'windows');
+      ConfigBuilder.build(
+        value,
+        VpnSettings(strictRoute: value.protocol == 'pptp'),
+        platform: 'windows',
+      );
     } on FormatException {
       rethrow;
     } catch (_) {

@@ -101,6 +101,10 @@ func main() {
 		return
 	}
 	host.pickQR = func() (*string, error) { return pickQRImage(ownerWindow.Load()) }
+	host.openTimeZoneSettings = openTimeZoneSettings
+	host.pickShareDestination = func(name string) (*string, error) {
+		return pickShareDestination(ownerWindow.Load(), name)
+	}
 	server := &http.Server{Handler: host, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 95 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() { _ = server.Serve(listener) }()
 	defer server.Close()

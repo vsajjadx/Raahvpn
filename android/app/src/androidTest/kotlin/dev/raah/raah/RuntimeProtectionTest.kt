@@ -43,6 +43,24 @@ class RuntimeProtectionTest(private val context: Context) {
         } finally { store.clear() }
     }
 
+    fun legacyCompiledRuntimeAndTileProfilesCannotBeRestored() {
+        for (kind in listOf("active", "tile")) {
+            val name = "instrumentation-$kind-legacy-${UUID.randomUUID()}"
+            val file = File(context.noBackupFilesDir, "$name.enc")
+            val control = context.getSharedPreferences("$name.control", Context.MODE_PRIVATE)
+            try {
+                file.writeBytes(byteArrayOf(0x52, 0x56, 0x50, 0x31))
+                check(control.edit().putBoolean("restore_allowed", true).commit())
+                val store = RuntimeProfileStore(context, name)
+                check(!store.exists()) { "A legacy restore marker must not authorize a compiled profile" }
+                check(store.load() == null && file.isFile)
+            } finally {
+                file.delete()
+                control.edit().clear().commit()
+            }
+        }
+    }
+
     fun plaintextConfigurationAndCrashSnapshotsCannotBeWritten() {
         val base = File(context.cacheDir, "privacy-${UUID.randomUUID()}")
         try {
@@ -223,6 +241,41 @@ class RuntimeProtectionTest(private val context: Context) {
         }
     }
 
+    fun rejectedReplacementPreservesTheLiveConnection() {
+        val active = VpnRuntime.begin("original", "all", emptyList())
+        try {
+            check(VpnRuntime.publishIfCurrent(active, "connected", "VPN tunnel active", 42L))
+            val previous = VpnRuntime.status()
+            val next = requireNotNull(VpnRuntime.beginReplacement(active, "invalid", "all", emptyList()))
+            check(VpnRuntime.publishReplacementRejection(next, previous, "Invalid configuration"))
+            check(VpnRuntime.status()["state"] == "connected")
+            check(VpnRuntime.status()["startedAt"] == 42L)
+            check(VpnRuntime.status()["replacementError"] == "Invalid configuration")
+            check(VpnRuntime.cancelStartupIfConnecting(next.generation) == null)
+            VpnRuntime.cancel()
+            check(!VpnRuntime.publishReplacementRejection(next, previous, "Stale failure"))
+        } finally {
+            VpnRuntime.publishIfGeneration(VpnRuntime.cancel(), "disconnected")
+        }
+    }
+
+    fun retainedTunnelErrorBelongsToTheCurrentGeneration() {
+        val failed = VpnRuntime.begin("startup", "all", emptyList())
+        try {
+            check(VpnRuntime.publishStartupFailure(failed.generation, "Startup failed", trafficBlocked = true))
+            check(VpnRuntime.status()["state"] == "error" && VpnRuntime.status()["trafficBlocked"] == true)
+            check(QuickSettingsTileState.fromRuntime("error", true, false, trafficBlocked = true).mode == QuickSettingsMode.ACTIVE)
+            val retry = VpnRuntime.begin("retry", "all", emptyList())
+            check(!VpnRuntime.publishStartupFailure(failed.generation, "Stale failure", trafficBlocked = true))
+            check(VpnRuntime.status()["state"] == "connecting")
+            val timeout = requireNotNull(VpnRuntime.cancelStartupIfConnecting(retry.generation))
+            check(VpnRuntime.publishStartupFailure(timeout, "Startup timed out", trafficBlocked = false))
+            check(VpnRuntime.status()["trafficBlocked"] != true)
+        } finally {
+            VpnRuntime.publishIfGeneration(VpnRuntime.cancel(), "disconnected")
+        }
+    }
+
     fun tileStyleSelectionRemainsEncryptedAfterActiveRestartIsCleared() {
         val unique = UUID.randomUUID().toString()
         val active = RuntimeProfileStore(context, "instrumentation-active-$unique")
@@ -251,6 +304,7 @@ class RuntimeProtectionInstrumentation : Instrumentation() {
         val tests = linkedMapOf<String, () -> Unit>(
             "encryptedRestartProfileRoundTripsAndRejectsTampering" to suite::encryptedRestartProfileRoundTripsAndRejectsTampering,
             "explicitClearDeletesCiphertextAndKeystoreKey" to suite::explicitClearDeletesCiphertextAndKeystoreKey,
+            "legacyCompiledRuntimeAndTileProfilesCannotBeRestored" to suite::legacyCompiledRuntimeAndTileProfilesCannotBeRestored,
             "plaintextConfigurationAndCrashSnapshotsCannotBeWritten" to suite::plaintextConfigurationAndCrashSnapshotsCannotBeWritten,
             "nativeStartupRepairsLegacySocketProtectionIdempotently" to suite::nativeStartupRepairsLegacySocketProtectionIdempotently,
             "realDelayConfigurationCannotCreateTunOrPersistControllerCredentials" to suite::realDelayConfigurationCannotCreateTunOrPersistControllerCredentials,
@@ -262,6 +316,8 @@ class RuntimeProtectionInstrumentation : Instrumentation() {
             "quickSettingsStateUsesLiveRuntimeRatherThanSavedCredentials" to suite::quickSettingsStateUsesLiveRuntimeRatherThanSavedCredentials,
             "oldServiceGenerationCannotCancelOrOverwriteNewTileStart" to suite::oldServiceGenerationCannotCancelOrOverwriteNewTileStart,
             "activeReplacementRequiresTheCurrentConnectedGeneration" to suite::activeReplacementRequiresTheCurrentConnectedGeneration,
+            "rejectedReplacementPreservesTheLiveConnection" to suite::rejectedReplacementPreservesTheLiveConnection,
+            "retainedTunnelErrorBelongsToTheCurrentGeneration" to suite::retainedTunnelErrorBelongsToTheCurrentGeneration,
             "tileStyleSelectionRemainsEncryptedAfterActiveRestartIsCleared" to suite::tileStyleSelectionRemainsEncryptedAfterActiveRestartIsCleared,
         )
         var failures = 0

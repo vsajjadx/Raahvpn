@@ -1,8 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../core/controller.dart';
+import '../core/shared_entry.dart';
 import '../core/subscriptions.dart';
 import '../core/subscription_fetcher.dart';
+import 'share_entry.dart';
 import 'widgets.dart';
 
 Future<({String name, String url})?> showSubscriptionDialog(
@@ -293,22 +295,33 @@ class _SubscriptionsPageState extends State<SubscriptionsPage> {
                       ),
                       PopupMenuButton<String>(
                         tooltip: 'Subscription options',
-                        enabled: !locked,
                         onSelected: (action) {
-                          if (action == 'edit') {
-                            _edit(subscription);
-                          } else {
-                            _delete(subscription);
+                          switch (action) {
+                            case 'share':
+                              showShareEntry(
+                                context,
+                                SharedEntry.subscription(subscription),
+                              );
+                            case 'edit':
+                              _edit(subscription);
+                            case 'delete':
+                              _delete(subscription);
                           }
                         },
-                        itemBuilder: (_) => const [
+                        itemBuilder: (_) => [
+                          const PopupMenuItem(
+                            value: 'share',
+                            child: Text('Share subscription'),
+                          ),
                           PopupMenuItem(
                             value: 'edit',
-                            child: Text('Edit name and URL'),
+                            enabled: !locked,
+                            child: const Text('Edit name and URL'),
                           ),
                           PopupMenuItem(
                             value: 'delete',
-                            child: Text('Remove subscription'),
+                            enabled: !locked,
+                            child: const Text('Remove subscription'),
                           ),
                         ],
                         icon: const Icon(

@@ -221,6 +221,7 @@ void main() {
       ]);
       expect((c['dns'] as Map)['final'], 'custom');
       expect(((c['dns'] as Map)['servers'] as List).first['server'], '9.9.9.9');
+      expect(((c['dns'] as Map)['servers'] as List).first['detour'], 'choose');
     });
     test('reject conflicting TUN, reserved names and unknown protocol', () {
       for (final value in [
@@ -282,6 +283,66 @@ void main() {
     });
   });
   group('tunnel routing', () {
+    test('strict routing rejects profile DNS and traffic that bypass the VPN', () {
+      for (final extra in [
+        {
+          'dns': {
+            'servers': [{'type': 'local', 'tag': 'system'}],
+          },
+        },
+        {
+          'dns': {
+            'servers': [{'type': 'https', 'tag': 'dns', 'server': '1.1.1.1', 'detour': 'raah-direct'}],
+          },
+        },
+        {
+          'route': {
+            'rules': [{'domain_suffix': ['example.net'], 'outbound': 'raah-direct'}],
+          },
+        },
+        {
+          'dns': {
+            'rules': [{'domain_suffix': ['example.net'], 'server': 'raah-bootstrap'}],
+          },
+        },
+      ]) {
+        final profile = vless();
+        expect(
+          () => ConfigBuilder.build(
+            VpnProfile.fromJson({
+              ...profile.toJson(),
+              'config': {...profile.config, ...extra},
+            }),
+            const VpnSettings(),
+            platform: 'android',
+          ),
+          throwsFormatException,
+        );
+      }
+    });
+
+    test('strict routing removes DNS client subnet hints', () {
+      final profile = vless();
+      final config = ConfigBuilder.build(
+        VpnProfile.fromJson({
+          ...profile.toJson(),
+          'config': {
+            ...profile.config,
+            'dns': {
+              'client_subnet': '198.51.100.0/24',
+              'servers': [{'type': 'udp', 'tag': 'custom', 'server': '9.9.9.9'}],
+              'rules': [{'domain_suffix': ['example.net'], 'server': 'custom', 'client_subnet': '198.51.100.0/24'}],
+            },
+          },
+        }),
+        const VpnSettings(ipv6: false),
+        platform: 'windows',
+      );
+      expect(config['dns']['servers'][0]['detour'], 'proxy');
+      expect(config['dns']['strategy'], 'ipv4_only');
+      expect(jsonEncode(config['dns']), isNot(contains('client_subnet')));
+    });
+
     test(
       'Android enables the native socket-protection gate for TCP and UDP',
       () {

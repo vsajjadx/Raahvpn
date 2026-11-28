@@ -11,6 +11,7 @@ import '../core/models.dart';
 import '../core/protocols.dart';
 import 'widgets.dart';
 import 'protection.dart';
+import 'server_location.dart';
 
 void _toast(BuildContext context, String text, {bool error = false}) {
   ScaffoldMessenger.of(context).showSnackBar(
@@ -806,6 +807,21 @@ class _SettingsPageState extends State<SettingsPage> {
     await _save(widget.vpn.settings.copyWith(mtu: value), toast: true);
   }
 
+  Future<void> _openTimeZoneSettings() async {
+    try {
+      if (isDesktopHost) {
+        await callDesktopHost('openTimeZoneSettings', {});
+      } else {
+        await const MethodChannel('dev.raah.vpn/control')
+            .invokeMethod<void>('openTimeZoneSettings');
+      }
+    } catch (_) {
+      if (mounted) {
+        _toast(context, 'Could not open date and time settings.', error: true);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
     animation: widget.vpn,
@@ -883,7 +899,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ],
                 const SizedBox(height: 18),
                 const Notice(
-                  text: 'Imported DNS settings take precedence. The encrypted bootstrap resolver looks up the VPN server separately.',
+                  text: 'Strict routing sends imported DNS through the VPN. VPN server lookup uses a separate bootstrap resolver.',
                 ),
               ],
             ),
@@ -927,7 +943,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 const Divider(color: line, height: 1),
                 _SettingSwitch(
                   title: 'Strict routing',
-                  subtitle: 'Applies strict_route rules when starting the VPN engine.',
+                  subtitle: 'Routes application DNS through the VPN and blocks direct routes in imported profiles.',
                   value: settings.strictRoute,
                   onChanged: locked
                       ? null
@@ -966,6 +982,39 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
             ),
           ),
+          if (isDesktopHost ||
+              (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)) ...[
+            const SizedBox(height: 20),
+            Panel(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const SectionTitle(
+                    'Device time zone',
+                    icon: Icons.schedule_rounded,
+                  ),
+                  const SizedBox(height: 10),
+                  if (widget.vpn.exitCountryCode case final country?)
+                    Text(
+                      'VPN exit country: ${exitCountryName(country)}',
+                      style: const TextStyle(color: ink, fontSize: 12),
+                    ),
+                  const Text(
+                    'Optional. Choose a time zone for your VPN location in system settings. The setting applies to the whole device.',
+                    style: TextStyle(color: muted, fontSize: 12, height: 1.9),
+                  ),
+                  const SizedBox(height: 12),
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: OutlinedButton(
+                      onPressed: _openTimeZoneSettings,
+                      child: const Text('Open date and time settings'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 20),
           ProtectionPanel(vpn: widget.vpn),
           const SizedBox(height: 20),
