@@ -37,6 +37,8 @@ func setWindowContext(wnd uintptr, data interface{}) {
 
 type browser interface {
 	Embed(hwnd uintptr) bool
+	Show() error
+	Hide() error
 	Resize()
 	Navigate(url string)
 	NavigateToString(htmlContent string)
@@ -59,12 +61,12 @@ type webview struct {
 }
 
 type WindowOptions struct {
-	Title           string
-	Width           uint
-	Height          uint
-	IconId          uint
-	Center          bool
-	InitiallyHidden bool
+	Title      string
+	Width      uint
+	Height     uint
+	IconId     uint
+	Center     bool
+	Borderless bool
 }
 
 type WebViewOptions struct {
@@ -231,6 +233,13 @@ func wndproc(hwnd, msg, wp, lp uintptr) uintptr {
 			return r
 		case w32.WMSize:
 			w.browser.Resize()
+		case 0x0018: // WM_SHOWWINDOW
+			if wp == 0 {
+				_ = w.browser.Hide()
+			} else {
+				_ = w.browser.Show()
+				w.browser.Resize()
+			}
 		case w32.WMActivate:
 			if wp == w32.WAInactive {
 				break
@@ -318,11 +327,15 @@ func (w *webview) CreateWithOptions(opts WindowOptions) bool {
 		posY = w32.CW_USEDEFAULT
 	}
 
+	style := uintptr(0xCF0000) // WS_OVERLAPPEDWINDOW
+	if opts.Borderless {
+		style = w32.WSThickFrame
+	}
 	w.hwnd, _, _ = w32.User32CreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(windowName)),
-		0xCF0000, // WS_OVERLAPPEDWINDOW
+		style,
 		uintptr(posX),
 		uintptr(posY),
 		uintptr(windowWidth),
@@ -334,15 +347,16 @@ func (w *webview) CreateWithOptions(opts WindowOptions) bool {
 	)
 	setWindowContext(w.hwnd, w)
 
-	if !opts.InitiallyHidden {
-		_, _, _ = w32.User32ShowWindow.Call(w.hwnd, w32.SWShow)
-		_, _, _ = w32.User32UpdateWindow.Call(w.hwnd)
-		_, _, _ = w32.User32SetFocus.Call(w.hwnd)
-	}
+	// WebView2 attaches to a visible, final-style HWND. Showing the frame
+	// after controller creation can leave the compositor on its blank surface.
+	_, _, _ = w32.User32ShowWindow.Call(w.hwnd, w32.SWShow)
+	_, _, _ = w32.User32UpdateWindow.Call(w.hwnd)
+	_, _, _ = w32.User32SetFocus.Call(w.hwnd)
 
 	if !w.browser.Embed(w.hwnd) {
 		return false
 	}
+	_ = w.browser.Show()
 	w.browser.Resize()
 	return true
 }
