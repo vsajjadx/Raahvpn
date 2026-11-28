@@ -134,30 +134,35 @@ func TestCandidatePreservesCertificateTrust(t *testing.T) {
 }
 
 func TestHTTPSAlternativeUsesSameAuthenticatedOutbound(t *testing.T) {
-	count := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		count++
-		if r.Header.Get("Authorization") != "Bearer private-test-key" || r.URL.Path != "/proxies/proxy / selected/delay" {
-			t.Error("changed proxy identity")
-		}
-		if count == 1 {
-			w.WriteHeader(503)
-			w.Write([]byte(`{"code":"RD-HTTPS-TIMEOUT","message":"private-secret"}`))
-			return
-		}
-		if r.URL.Query().Get("url") != "https://www.cloudflare.com/cdn-cgi/trace" {
-			t.Error("wrong alternate destination")
-		}
-		w.Write([]byte(`{"delay":25}`))
-	}))
-	defer server.Close()
-	got := testSession(server, context.Background()).probe(context.Background())
-	if got.State != "ok" || count != 2 {
-		t.Fatalf("%+v attempts=%d", got, count)
+	for _, code := range []string{"RD-HTTPS-TIMEOUT", "RD-OUTBOUND-HEADER"} {
+		t.Run(code, func(t *testing.T) {
+			count := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				count++
+				if r.Header.Get("Authorization") != "Bearer private-test-key" || r.URL.Path != "/proxies/proxy / selected/delay" {
+					t.Error("changed proxy identity")
+				}
+				if count == 1 {
+					w.WriteHeader(503)
+					w.Write([]byte(`{"code":"` + code + `","message":"private-secret"}`))
+					return
+				}
+				if r.URL.Query().Get("url") != "https://www.cloudflare.com/cdn-cgi/trace" {
+					t.Error("wrong alternate destination")
+				}
+				w.Write([]byte(`{"delay":25}`))
+			}))
+			defer server.Close()
+			got := testSession(server, context.Background()).probe(context.Background())
+			if got.State != "ok" || count != 2 {
+				t.Fatalf("%+v attempts=%d", got, count)
+			}
+		})
 	}
 }
+
 func TestHTTPSDoesNotRetryOutboundOrCertificateFailure(t *testing.T) {
-	for _, code := range []string{"RD-OUTBOUND-REALITY", "RD-OUTBOUND-PIN", "RD-OUTBOUND-HEADER", "RD-OUTBOUND-TIMEOUT", "RD-HTTPS-CERTIFICATE", "RD-HTTPS-private-secret"} {
+	for _, code := range []string{"RD-OUTBOUND-REALITY", "RD-OUTBOUND-PIN", "RD-OUTBOUND-TIMEOUT", "RD-HTTPS-CERTIFICATE", "RD-HTTPS-private-secret"} {
 		count := 0
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			count++

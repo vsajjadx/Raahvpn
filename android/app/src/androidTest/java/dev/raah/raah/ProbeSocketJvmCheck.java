@@ -60,11 +60,13 @@ public final class ProbeSocketJvmCheck {
             if (!error.getSafeMessage().contains("RD-HTTP-" + code)) throw new AssertionError("Status lost");
             if (ProbeErrors.INSTANCE.failure(ProbeStage.RESPONSE, error) != error) throw new AssertionError("Status overwritten");
         }
-        testTargets();
+        testAlternativeTarget("RD-HTTPS-CLOSED");
+        testAlternativeTarget("RD-OUTBOUND-HEADER");
+        testNonRetryableErrors();
         System.out.println("PASS: bind before protection, loopback roundtrip, rejected protection stops, safe stages and HTTP statuses");
     }
 
-    private static void testTargets() throws Exception {
+    private static void testAlternativeTarget(String firstFailure) throws Exception {
         java.util.List<String> requests = new java.util.ArrayList<>();
         java.util.concurrent.atomic.AtomicReference<Throwable> peerFailure = new java.util.concurrent.atomic.AtomicReference<>();
         try (ServerSocket server = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
@@ -77,7 +79,7 @@ public final class ProbeSocketJvmCheck {
                             java.io.BufferedReader reader=new java.io.BufferedReader(new java.io.InputStreamReader(socket.getInputStream()));
                             requests.add(reader.readLine());
                             while(!reader.readLine().isEmpty()) {}
-                            String body=i==0 ? "RD-HTTPS-CLOSED" : "87";
+                            String body=i==0 ? firstFailure : "87";
                             String response="HTTP/1.0 "+(i==0?"503 Error":"200 OK")+"\r\nContent-Length: "+body.length()+"\r\n\r\n"+body;
                             socket.getOutputStream().write(response.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
                         }
@@ -104,7 +106,10 @@ public final class ProbeSocketJvmCheck {
                 for(String request:requests) if(!request.startsWith("GET /proxies/same-outbound/")) throw new AssertionError("Outbound changed");
             } finally {server.close();peer.join(2500);}
         }
-        for(String code:new String[]{"RD-OUTBOUND-REFUSED","RD-HTTPS-CERTIFICATE","RD-OUTBOUND-PIN","RD-OUTBOUND-HEADER","RD-TEST-TIMEOUT"}) {
+    }
+
+    private static void testNonRetryableErrors() throws Exception {
+        for(String code:new String[]{"RD-OUTBOUND-REFUSED","RD-HTTPS-CERTIFICATE","RD-OUTBOUND-PIN","RD-TEST-TIMEOUT"}) {
             java.util.concurrent.atomic.AtomicInteger attempts=new java.util.concurrent.atomic.AtomicInteger();
             try {
                 ProbeTargets.INSTANCE.measure(url -> {attempts.incrementAndGet();throw ProbeErrors.INSTANCE.coreCode(code);});
@@ -114,6 +119,6 @@ public final class ProbeSocketJvmCheck {
             }
         }
         if(ProbeErrors.INSTANCE.coreCode("RD-HTTPS-private.example")!=null) throw new AssertionError("Unrecognized core data accepted");
-        System.out.println("PASS: alternate HTTPS target uses same outbound; outbound failures do not retry; unknown codes rejected");
+        System.out.println("PASS: alternate HTTPS target uses same outbound after HTTPS or header failure; other outbound failures do not retry; unknown codes rejected");
     }
 }

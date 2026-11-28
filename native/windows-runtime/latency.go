@@ -107,9 +107,10 @@ func (s *latencySession) probe(ctx context.Context) LatencyResult {
 	stop := context.AfterFunc(s.ctx, cancel)
 	defer stop()
 	result, code := s.attempt(ctx, "https://www.gstatic.com/generate_204")
-	// A second destination can distinguish destination restrictions after the
-	// outbound connected. Certificate failures and outbound failures are final.
-	if result.State == "failed" && strings.HasPrefix(code, "RD-HTTPS-") && code != "RD-HTTPS-CERTIFICATE" && ctx.Err() == nil {
+	// A new connection can recover an interrupted TCP header exchange. Keep
+	// the selected outbound and verify an actual HTTPS response on the retry.
+	retry := code == "RD-OUTBOUND-HEADER" || (strings.HasPrefix(code, "RD-HTTPS-") && code != "RD-HTTPS-CERTIFICATE")
+	if result.State == "failed" && retry && ctx.Err() == nil {
 		result, _ = s.attempt(ctx, "https://www.cloudflare.com/cdn-cgi/trace")
 	}
 	if s.ctx.Err() != nil {

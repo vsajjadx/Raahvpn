@@ -94,9 +94,10 @@ internal object ProbeTargets {
         try {
             return attempt.run(PRIMARY)
         } catch (failure: ProbeFailure) {
-            // Only a target HTTPS failure merits another target. Preserve trust
-            // failures and every proxy/network/control error without retrying.
-            if (!failure.code.startsWith("RD-HTTPS-") || failure.code == "RD-HTTPS-CERTIFICATE") throw failure
+            // A fresh connection can recover an interrupted TCP header exchange.
+            val retry = failure.code == "RD-OUTBOUND-HEADER" ||
+                (failure.code.startsWith("RD-HTTPS-") && failure.code != "RD-HTTPS-CERTIFICATE")
+            if (!retry) throw failure
             return attempt.run(ALTERNATE)
         }
     }
