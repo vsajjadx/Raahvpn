@@ -177,7 +177,10 @@ object LatencyProbe {
         return root.toString()
     }
 
-    fun probe(context: Context, connected: Boolean, config: String?, locate: Boolean = false, callback: (Map<String, Any>) -> Unit) {
+    fun probe(
+        context: Context, connected: Boolean, config: String?, locate: Boolean = false,
+        quick: Boolean = false, callback: (Map<String, Any>) -> Unit
+    ) {
         val kind = if (locate) "location" else "https"
         if (locate && !connected) {
             callback(unavailable(kind, "Connect the VPN before checking its country.")); return
@@ -210,11 +213,16 @@ object LatencyProbe {
             val diagnostic = ProbeErrors.failure(stage.get(), error)
             return mapOf("kind" to kind, "state" to "failed", "code" to diagnostic.code, "message" to diagnostic.safeMessage)
         }
+        val timeoutMillis = when {
+            !connected -> 22000L
+            quick && !locate -> 4000L
+            else -> 12500L
+        }
         val timeout = deadlines.schedule({
             finish(failed(java.net.SocketTimeoutException()))
             // Interrupt startup without blocking the deadline scheduler or live VPN queue.
             isolated.get()?.let { core -> Thread({ runCatching { core.closeService() } }, "raah-probe-cancel").start() }
-        }, if (connected) 12500L else 22000L, TimeUnit.MILLISECONDS)
+        }, timeoutMillis, TimeUnit.MILLISECONDS)
         try { workers.execute {
             try {
                 val probeSession = if (connected) session!! else {

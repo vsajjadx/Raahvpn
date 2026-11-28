@@ -120,9 +120,9 @@ const protocols = <ProtocolInfo>[
   ProtocolInfo(
     'pptp',
     'PPTP',
-    'Unavailable',
-    external: true,
-    note: 'A system GRE adapter is required.',
+    'Windows',
+    uri: true,
+    note: 'Windows system adapter. Requires MS-CHAPv2 and MPPE. Carries IPv4 traffic.',
   ),
   ProtocolInfo(
     'sstp',
@@ -164,6 +164,7 @@ const supportedOutboundTypes = {
   'tor',
   'ikev2',
   'l2tp',
+  'pptp',
   'sstp',
   'softether',
   'masque',

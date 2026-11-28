@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'iran_routing.dart';
 import 'models.dart';
+import 'pptp.dart';
 
 class ConfigBuilder {
   static const _serverDns = 'raah-server-dns';
@@ -35,6 +36,25 @@ class ConfigBuilder {
         .map((x) => Map<String, dynamic>.from(x as Map))
         .toList();
     final nodes = [...outbounds, ...endpoints];
+    if (nodes.any((node) => node['type'] == 'pptp')) {
+      if (platform != 'windows') {
+        throw const FormatException('PPTP is available only on Windows.');
+      }
+      if (config.keys.any((key) => key != 'outbounds') || outbounds.length != 1) {
+        throw const FormatException('Import PPTP as a standalone profile.');
+      }
+      if (settings.usesDirectRouting ||
+          settings.dns != DnsProvider.cloudflare ||
+          settings.mtu != 1500 ||
+          !settings.strictRoute) {
+        throw const FormatException(
+          'PPTP requires All apps, Strict routing, default DNS and MTU, and bypass options off.',
+        );
+      }
+      return {
+        'outbounds': [normalizePptpOutbound(outbounds.single)],
+      };
+    }
     for (final node in nodes.where((node) => node['type'] == 'tor')) {
       if (node.keys.any((key) => key != 'type' && key != 'tag')) {
         throw const FormatException('Tor profiles only accept type and tag.');

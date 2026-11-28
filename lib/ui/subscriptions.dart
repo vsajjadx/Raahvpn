@@ -5,6 +5,14 @@ import '../core/subscriptions.dart';
 import '../core/subscription_fetcher.dart';
 import 'widgets.dart';
 
+Future<({String name, String url})?> showSubscriptionDialog(
+  BuildContext context, {
+  VpnSubscription? subscription,
+}) => showDialog<({String name, String url})>(
+  context: context,
+  builder: (_) => _SubscriptionDialog(subscription: subscription),
+);
+
 class SubscriptionsPage extends StatefulWidget {
   const SubscriptionsPage({super.key, required this.vpn});
   final VpnController vpn;
@@ -55,9 +63,9 @@ class _SubscriptionsPageState extends State<SubscriptionsPage> {
     if (_busy || (subscription != null && widget.vpn.status.isConnected)) {
       return;
     }
-    final result = await showDialog<({String name, String url})>(
-      context: context,
-      builder: (_) => _SubscriptionDialog(subscription: subscription),
+    final result = await showSubscriptionDialog(
+      context,
+      subscription: subscription,
     );
     if (!mounted || result == null) return;
     await _run(

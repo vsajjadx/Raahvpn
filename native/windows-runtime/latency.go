@@ -16,6 +16,7 @@ type LatencyArgs struct {
 	Config    string `json:"config"`
 	Connected bool   `json:"connected"`
 	Locate    bool   `json:"locate"`
+	Quick     bool   `json:"quick"`
 }
 
 type LatencyResult struct {

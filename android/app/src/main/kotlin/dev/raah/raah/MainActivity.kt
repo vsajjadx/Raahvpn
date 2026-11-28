@@ -88,6 +88,7 @@ class MainActivity : FlutterActivity() {
                         call.argument<Boolean>("connected") == true,
                         call.argument<String>("config"),
                         call.argument<Boolean>("locate") == true,
+                        call.argument<Boolean>("quick") == true,
                     ) { value -> result.success(value) }
                     "protectionStatus", "getProtectionStatus" -> {
                         val id = ProtectionStatus.request(this) { status -> result.success(status) }

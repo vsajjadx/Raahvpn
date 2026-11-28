@@ -806,18 +806,6 @@ class _SettingsPageState extends State<SettingsPage> {
     await _save(widget.vpn.settings.copyWith(mtu: value), toast: true);
   }
 
-  Future<void> _setAutoFailover(bool enabled) async {
-    if (_saving) return;
-    setState(() => _saving = true);
-    try {
-      await widget.vpn.setAutoFailover(enabled);
-    } catch (error) {
-      if (mounted) _toast(context, _errorText(error), error: true);
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
     animation: widget.vpn,
@@ -910,15 +898,6 @@ class _SettingsPageState extends State<SettingsPage> {
                   icon: Icons.tune_rounded,
                 ),
                 const SizedBox(height: 12),
-                _SettingSwitch(
-                  title: 'Automatic failover',
-                  subtitle: 'Switches to a reachable server with the lowest Real Delay when the active server stops working.',
-                  value: settings.autoFailover,
-                  onChanged: _saving || widget.vpn.status.isBusy
-                      ? null
-                      : _setAutoFailover,
-                ),
-                const Divider(color: line, height: 1),
                 _SettingSwitch(
                   title: 'Tunnel IPv6',
                   subtitle: 'When disabled, the tunnel blocks IPv6 traffic.',
@@ -1070,14 +1049,16 @@ class ProtocolsPage extends StatefulWidget {
 }
 
 class _ProtocolsPageState extends State<ProtocolsPage> {
-  bool _unavailable(ProtocolInfo protocol) => protocol.external;
+  bool _unavailable(ProtocolInfo protocol) =>
+      protocol.external ||
+      (protocol.id == 'pptp' && !widget.vpn.capabilities.supportsPptp);
   String _filter = 'all';
   String _search = '';
   @override
   Widget build(BuildContext context) {
     final filtered = protocols.where((protocol) {
       final category = switch (_filter) {
-        'link' => protocol.uri,
+        'link' => protocol.uri && !_unavailable(protocol),
         'advanced' => !protocol.uri && !_unavailable(protocol),
         'external' => _unavailable(protocol),
         _ => true,
@@ -1119,7 +1100,7 @@ class _ProtocolsPageState extends State<ProtocolsPage> {
                     ('all', 'All'),
                     ('link', 'Link import'),
                     ('advanced', 'JSON config'),
-                    ('external', 'External'),
+                    ('external', 'Unavailable'),
                   ])
                     ChoiceChip(
                       label: Text(
@@ -1203,7 +1184,7 @@ class _ProtocolsPageState extends State<ProtocolsPage> {
                       Tag(
                         protocol.id == 'tor'
                             ? 'Bundled'
-                            : protocol.external
+                            : _unavailable(protocol)
                             ? 'Unavailable'
                             : protocol.uri
                             ? 'Link + JSON'

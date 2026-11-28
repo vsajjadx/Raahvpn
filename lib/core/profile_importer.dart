@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'config_builder.dart';
 import 'models.dart';
+import 'pptp.dart';
 import 'protocols.dart';
 import 'import_options.dart';
 import 'wireguard_importer.dart';
@@ -441,6 +442,7 @@ class ProfileImporter {
       'socks' => 1080,
       'ssh' => 22,
       'l2tp' => 500,
+      'pptp' => 1723,
       _ => scheme == 'http' ? 80 : 443,
     };
     final port = uri.hasPort ? uri.port : defaultPort;
@@ -810,9 +812,10 @@ class ProfileImporter {
             'server_name': q['sni'] ?? uri.host,
           };
         }
-      case 'sstp' || 'softether' || 'l2tp':
+      case 'sstp' || 'softether' || 'l2tp' || 'pptp':
         _query(q, {
-          if (type == 'l2tp') 'psk' else 'sni',
+          if (type == 'l2tp') 'psk',
+          if (type == 'sstp' || type == 'softether') 'sni',
           if (type == 'softether') 'hub',
         });
         final colon = uri.userInfo.indexOf(':');
@@ -826,7 +829,7 @@ class ProfileImporter {
         if (type == 'softether') outbound['hub'] = q['hub'];
         if (type == 'l2tp') {
           outbound['psk'] = q['psk'];
-        } else {
+        } else if (type != 'pptp') {
           _tls(outbound, q, uri.host, defaultEnabled: true);
         }
       default:
@@ -1242,6 +1245,10 @@ class ProfileImporter {
 
   static void _validateBuiltInOutbound(Map<String, dynamic> node) {
     final type = node['type'];
+    if (type == 'pptp') {
+      node.addAll(normalizePptpOutbound(node));
+      return;
+    }
     if (type == 'tor') {
       if (node.keys.any((key) => key != 'type' && key != 'tag')) {
         throw const FormatException('Tor profiles only accept type and tag.');

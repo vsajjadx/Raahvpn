@@ -28,6 +28,9 @@ func (e *Engine) probeCandidateLatency(ctx context.Context, raw string) LatencyR
 	if json.Unmarshal([]byte(raw), &config) != nil || config == nil || unsafeEngineConfig(config) {
 		return failed
 	}
+	if _, pptp, _ := parsePPTPConfig(config, "all", nil, false); pptp {
+		return pptpUnavailable(false)
+	}
 	if candidateNeedsActiveConnection(config) {
 		return LatencyResult{Kind: "https", State: "unavailable", Message: "Real delay for this protocol requires an active connection."}
 	}
@@ -82,7 +85,7 @@ func (e *Engine) probeCandidateLatency(ctx context.Context, raw string) LatencyR
 		return failed
 	}
 	// The same bundled pinned core is used; configuration cannot choose a process.
-	if e.Capabilities()["available"] != true {
+	if e.coreCapabilities()["available"] != true {
 		return failed
 	}
 	cmd := exec.CommandContext(ctx, e.core, "run", "-c", file)

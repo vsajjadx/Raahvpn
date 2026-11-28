@@ -7,7 +7,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:raah/core/controller.dart';
 import 'package:raah/core/latency.dart';
-import 'package:raah/core/models.dart';
 import 'package:raah/core/runtime_web.dart';
 import 'package:raah/core/subscription_response.dart';
 
@@ -355,81 +354,92 @@ void main() {
     expect(vpn.status.isConnected, isFalse);
   });
 
-  test('automatic failover confirms a broken active server and chooses the fastest verified backup', () async {
-    final runtime = _FastestRuntime();
-    final switched = Completer<void>();
-    final tested = <String>[];
-    var healthy = true;
-    var activeChecks = 0;
-    final vpn = VpnController(
-      runtime: runtime,
-      failoverConfirmationDelay: Duration.zero,
-      subscriptionFetcher: (_) async =>
-          const SubscriptionResponse(_fastestFixtures),
-      latencyProbe: (args) async {
-        if (args['connected'] == true) {
-          activeChecks++;
-          return healthy
-              ? const LatencyResult(state: 'ok', milliseconds: 40)
-              : const LatencyResult(state: 'failed');
+  test(
+    'Switch fastest uses measured backup delays after a live failure',
+    () async {
+      final runtime = _FastestRuntime();
+      final switched = Completer<void>();
+      final tested = <String>[];
+      var healthy = true;
+      var activeChecks = 0;
+      final quickChecks = <bool>[];
+      final vpn = VpnController(
+        runtime: runtime,
+        failoverConfirmationDelay: Duration.zero,
+        subscriptionFetcher: (_) async =>
+            const SubscriptionResponse(_fastestFixtures),
+        latencyProbe: (args) async {
+          if (args['connected'] == true) {
+            activeChecks++;
+            quickChecks.add(args['quick'] == true);
+            return healthy
+                ? const LatencyResult(state: 'ok', milliseconds: 40)
+                : const LatencyResult(state: 'failed');
+          }
+          final host = _testProbeHost(args);
+          tested.add(host);
+          return LatencyResult(
+            state: 'ok',
+            milliseconds: switch (host) {
+              'two.example' => 32,
+              'three.example' => 16,
+              _ => 1,
+            },
+          );
+        },
+        countryProbe: () async => null,
+      );
+      vpn.addListener(() {
+        if (vpn.connectionProfile?.name == 'Three' &&
+            vpn.status.isConnected &&
+            !vpn.failoverInProgress &&
+            !switched.isCompleted) {
+          switched.complete();
         }
-        final host = _testProbeHost(args);
-        tested.add(host);
-        return LatencyResult(
-          state: 'ok',
-          milliseconds: switch (host) {
-            'two.example' => 32,
-            'three.example' => 16,
-            _ => 1,
-          },
-        );
-      },
-      countryProbe: () async => null,
-    );
-    vpn.addListener(() {
-      if (vpn.connectionProfile?.name == 'Three' &&
-          vpn.status.isConnected &&
-          !vpn.failoverInProgress &&
-          !switched.isCompleted) {
-        switched.complete();
-      }
-    });
-    addTearDown(vpn.dispose);
-    await vpn.initialize();
-    await vpn.addSubscription(
-      name: 'Primary provider',
-      url: 'https://example.test/sub',
-    );
-    await vpn.importProfiles('trojan://test@unrelated.example:443#Unrelated');
-    await vpn.connect();
-    await vpn.refreshConnectionLatency();
-    expect(vpn.connectionVerified, isTrue);
-    healthy = false;
-    await vpn.refreshConnectionLatency();
-    await switched.future.timeout(const Duration(seconds: 3));
+      });
+      addTearDown(vpn.dispose);
+      await vpn.initialize();
+      await vpn.addSubscription(
+        name: 'Primary provider',
+        url: 'https://example.test/sub',
+      );
+      await vpn.importProfiles('trojan://test@unrelated.example:443#Unrelated');
+      await vpn.connect();
+      await vpn.switchFastestServer();
+      expect(vpn.connectionVerified, isTrue);
+      expect(tested, unorderedEquals(['two.example', 'three.example']));
+      healthy = false;
+      await vpn.refreshConnectionLatency();
+      await switched.future.timeout(const Duration(seconds: 3));
 
-    expect(tested, unorderedEquals(['two.example', 'three.example']));
-    expect(activeChecks, greaterThanOrEqualTo(3));
-    expect(runtime.started, ['one.example', 'three.example']);
-    expect(runtime.stops, 1);
-    expect(vpn.failoverMessage, contains('Three'));
-  });
+      expect(tested, unorderedEquals(['two.example', 'three.example']));
+      expect(activeChecks, greaterThanOrEqualTo(3));
+      expect(quickChecks.first, isFalse);
+      expect(quickChecks.skip(1), everyElement(isTrue));
+      expect(runtime.started, ['one.example', 'three.example']);
+      expect(runtime.stops, 1);
+      expect(vpn.failoverMessage, contains('Three'));
+    },
+  );
 
   test(
     'one transient HTTPS failure does not switch the active server',
     () async {
       final runtime = _FastestRuntime();
       final recovered = Completer<void>();
-      var activeChecks = 0;
+      var failOnce = false;
+      var failed = false;
       var tested = 0;
       final vpn = VpnController(
         runtime: runtime,
         failoverConfirmationDelay: Duration.zero,
         latencyProbe: (args) async {
           if (args['connected'] == true) {
-            activeChecks++;
-            if (activeChecks == 2) return const LatencyResult(state: 'failed');
-            if (activeChecks == 3) recovered.complete();
+            if (failOnce && !failed) {
+              failed = true;
+              return const LatencyResult(state: 'failed');
+            }
+            if (failed && !recovered.isCompleted) recovered.complete();
             return const LatencyResult(state: 'ok', milliseconds: 40);
           }
           tested++;
@@ -441,12 +451,13 @@ void main() {
       await vpn.initialize();
       await _importFastestFixtures(vpn);
       await vpn.connect();
-      await vpn.refreshConnectionLatency();
+      await vpn.switchFastestServer();
+      failOnce = true;
       await vpn.refreshConnectionLatency();
       await recovered.future.timeout(const Duration(seconds: 3));
       await Future<void>.delayed(Duration.zero);
 
-      expect(tested, 0);
+      expect(tested, 2);
       expect(runtime.started, ['one.example']);
       expect(runtime.stops, 0);
       expect(vpn.connectionVerified, isTrue);
@@ -454,7 +465,7 @@ void main() {
   );
 
   test(
-    'automatic failover scans backups once per outage and can be turned off',
+    'Switch fastest reports when no measured backups are available',
     () async {
       final runtime = _FastestRuntime();
       final exhausted = Completer<void>();
@@ -474,7 +485,7 @@ void main() {
       );
       vpn.addListener(() {
         if (!vpn.failoverInProgress &&
-            vpn.failoverMessage?.contains('No backup') == true &&
+            vpn.failoverMessage?.contains('No measured backup') == true &&
             !exhausted.isCompleted) {
           exhausted.complete();
         }
@@ -483,7 +494,7 @@ void main() {
       await vpn.initialize();
       await _importFastestFixtures(vpn);
       await vpn.connect();
-      await vpn.refreshConnectionLatency();
+      await vpn.switchFastestServer();
       healthy = false;
       await vpn.refreshConnectionLatency();
       await exhausted.future.timeout(const Duration(seconds: 3));
@@ -492,54 +503,45 @@ void main() {
       await vpn.refreshConnectionLatency();
       await Future<void>.delayed(Duration.zero);
       expect(tested, 2);
-      await vpn.setAutoFailover(false);
-      expect(vpn.settings.autoFailover, isFalse);
-      expect(VpnSettings.fromJson(vpn.settings.toJson()).autoFailover, isFalse);
-      expect(VpnSettings.fromJson({}).autoFailover, isTrue);
+      vpn.stopSwitchFastest();
+      expect(vpn.switchFastestEnabled, isFalse);
+      expect(vpn.status.isConnected, isTrue);
       expect(runtime.started, ['one.example']);
       expect(runtime.stops, 0);
     },
   );
 
-  test(
-    'disconnect cancels automatic failover while it measures backups',
-    () async {
-      final runtime = _FastestRuntime();
-      final pending = Completer<LatencyResult>();
-      final backupReady = Completer<void>();
-      var healthy = true;
-      final vpn = VpnController(
-        runtime: runtime,
-        failoverConfirmationDelay: Duration.zero,
-        latencyProbe: (args) async {
-          if (args['connected'] == true) {
-            return healthy
-                ? const LatencyResult(state: 'ok', milliseconds: 40)
-                : const LatencyResult(state: 'failed');
-          }
-          if (!backupReady.isCompleted) backupReady.complete();
-          return pending.future;
-        },
-        countryProbe: () async => null,
-      );
-      addTearDown(vpn.dispose);
-      await vpn.initialize();
-      await _importFastestFixtures(vpn);
-      await vpn.connect();
-      await vpn.refreshConnectionLatency();
-      healthy = false;
-      await vpn.refreshConnectionLatency();
-      await backupReady.future.timeout(const Duration(seconds: 3));
-      expect(vpn.failoverInProgress, isTrue);
-      await vpn.disconnect();
+  test('disconnect cancels Switch fastest while it measures backups', () async {
+    final runtime = _FastestRuntime();
+    final pending = Completer<LatencyResult>();
+    final backupReady = Completer<void>();
+    final vpn = VpnController(
+      runtime: runtime,
+      failoverConfirmationDelay: Duration.zero,
+      latencyProbe: (args) async {
+        if (args['connected'] == true) {
+          return const LatencyResult(state: 'ok', milliseconds: 40);
+        }
+        if (!backupReady.isCompleted) backupReady.complete();
+        return pending.future;
+      },
+      countryProbe: () async => null,
+    );
+    addTearDown(vpn.dispose);
+    await vpn.initialize();
+    await _importFastestFixtures(vpn);
+    await vpn.connect();
+    final preparation = vpn.switchFastestServer();
+    await backupReady.future.timeout(const Duration(seconds: 3));
+    expect(vpn.switchFastestEnabled, isTrue);
+    await vpn.disconnect();
 
-      pending.complete(const LatencyResult(state: 'ok', milliseconds: 5));
-      await Future<void>.delayed(Duration.zero);
-      expect(vpn.failoverInProgress, isFalse);
-      expect(vpn.status.isConnected, isFalse);
-      expect(runtime.started, ['one.example']);
-    },
-  );
+    pending.complete(const LatencyResult(state: 'ok', milliseconds: 5));
+    await preparation;
+    expect(vpn.switchFastestEnabled, isFalse);
+    expect(vpn.status.isConnected, isFalse);
+    expect(runtime.started, ['one.example']);
+  });
 
   for (final platform in [TargetPlatform.windows, TargetPlatform.android]) {
     test(
@@ -553,6 +555,7 @@ void main() {
         final vpn = VpnController(
           runtime: runtime,
           failoverConfirmationDelay: Duration.zero,
+          liveProbeInterval: const Duration(milliseconds: 20),
           latencyProbe: (args) async => args['connected'] == true && !healthy
               ? const LatencyResult(state: 'failed')
               : const LatencyResult(state: 'ok', milliseconds: 25),
@@ -569,7 +572,7 @@ void main() {
         await vpn.initialize();
         await _importFastestFixtures(vpn);
         await vpn.connect();
-        await vpn.refreshConnectionLatency();
+        await vpn.switchFastestServer();
         expect(vpn.connectionVerified, isTrue);
 
         vpn.setProbeForeground(
@@ -578,7 +581,6 @@ void main() {
         );
         expect(vpn.connectionVerified, isTrue);
         healthy = false;
-        await vpn.refreshConnectionLatency();
         await switched.future.timeout(const Duration(seconds: 3));
 
         expect(runtime.started, ['one.example', 'two.example']);
@@ -605,7 +607,7 @@ void main() {
     await vpn.initialize();
     await _importFastestFixtures(vpn);
     await vpn.connect();
-    await vpn.refreshConnectionLatency();
+    await vpn.switchFastestServer();
     expect(vpn.connectionVerified, isTrue);
 
     runtime.latched = true;
@@ -614,10 +616,88 @@ void main() {
     await runtime.latchObserved.future.timeout(const Duration(seconds: 3));
     await Future<void>.delayed(Duration.zero);
 
-    expect(candidateChecks, 0);
+    expect(candidateChecks, 2);
     expect(runtime.started, ['one.example']);
     expect(runtime.stops, 0);
   });
+
+  test(
+    'normal and one-time Fastest server connections only verify once',
+    () async {
+      final runtime = _FastestRuntime();
+      var liveChecks = 0;
+      final vpn = VpnController(
+        runtime: runtime,
+        liveProbeInterval: const Duration(milliseconds: 10),
+        latencyProbe: (args) async {
+          if (args['connected'] == true) liveChecks++;
+          return const LatencyResult(state: 'ok', milliseconds: 20);
+        },
+        countryProbe: () async => null,
+      );
+      addTearDown(vpn.dispose);
+      await vpn.initialize();
+      await _importFastestFixtures(vpn);
+      await vpn.connect();
+      await Future<void>.delayed(const Duration(milliseconds: 45));
+      expect(liveChecks, 1);
+      expect(vpn.switchFastestEnabled, isFalse);
+
+      await vpn.disconnect();
+      await vpn.connectFastestServer();
+      await Future<void>.delayed(const Duration(milliseconds: 45));
+      expect(liveChecks, 2);
+      expect(vpn.switchFastestEnabled, isFalse);
+      expect(vpn.status.isConnected, isTrue);
+    },
+  );
+
+  test(
+    'a native engine loss switches immediately using existing Real Delay',
+    () async {
+      final runtime = _FastestRuntime();
+      final switched = Completer<void>();
+      final tested = <String>[];
+      final vpn = VpnController(
+        runtime: runtime,
+        liveProbeInterval: const Duration(hours: 1),
+        latencyProbe: (args) async {
+          if (args['connected'] == true) {
+            return const LatencyResult(state: 'ok', milliseconds: 35);
+          }
+          final host = _testProbeHost(args);
+          tested.add(host);
+          return LatencyResult(
+            state: 'ok',
+            milliseconds: host == 'three.example' ? 15 : 35,
+          );
+        },
+        countryProbe: () async => null,
+      );
+      addTearDown(vpn.dispose);
+      await vpn.initialize();
+      await _importFastestFixtures(vpn);
+      await vpn.testProfileLatency(vpn.profiles.last.id);
+      await vpn.connect();
+      await vpn.switchFastestServer();
+      expect(tested, ['three.example']);
+      vpn.addListener(() {
+        if (vpn.connectionProfile?.name == 'Three' &&
+            vpn.status.isConnected &&
+            !vpn.failoverInProgress &&
+            !switched.isCompleted) {
+          switched.complete();
+        }
+      });
+      runtime.events.add(
+        const VpnStatus(state: 'error', message: 'Engine exited.'),
+      );
+      await switched.future.timeout(const Duration(seconds: 3));
+      expect(tested, ['three.example']);
+      expect(runtime.started, ['one.example', 'three.example']);
+      expect(runtime.stops, 0);
+    },
+  );
 
   test('fastest server can retry a selected replacement after the old tunnel stays active', () async {
     final runtime = _ReplacementFastestRuntime();
@@ -702,7 +782,7 @@ String _testProbeHost(Map<String, dynamic> args) {
   return (config['outbounds'] as List).first['server'] as String;
 }
 
-class _FastestRuntime extends ProbeRuntime {
+class _FastestRuntime extends _SystemTileRuntime {
   final started = <String>[];
   int stops = 0;
 

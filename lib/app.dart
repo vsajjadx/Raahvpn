@@ -26,6 +26,8 @@ bool _hasQrImagePicker(VpnController vpn) =>
 
 enum _QrSource { camera, image }
 
+enum _HomeAddAction { profile, subscription }
+
 class RaahApp extends StatelessWidget {
   const RaahApp({super.key, this.controller});
   final VpnController? controller;
@@ -151,7 +153,8 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
           defaultTargetPlatform == TargetPlatform.android &&
           state != AppLifecycleState.detached,
     );
-    if (state == AppLifecycleState.resumed && vpn.status.state == 'disconnected') {
+    if (state == AppLifecycleState.resumed &&
+        vpn.status.state == 'disconnected') {
       _publicIp = null;
       changed();
     }
@@ -228,7 +231,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
                 backgroundColor: surface,
                 title: const SizedBox.shrink(),
                 actions: [
-                  if (page == 0) subscriptionRefresh(),
+                  if (page == 0) ...[homeAddMenu(), subscriptionRefresh()],
                   statusChip(compact: true),
                   const SizedBox(width: 14),
                 ],
@@ -297,7 +300,10 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
                               style: const TextStyle(fontSize: 12),
                             ),
                             const Spacer(),
-                            if (page == 0) subscriptionRefresh(),
+                            if (page == 0) ...[
+                              homeAddMenu(),
+                              subscriptionRefresh(),
+                            ],
                             statusChip(),
                           ],
                         ),
@@ -391,11 +397,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
                 onPressed: canImport ? importQrFromHome : null,
                 icon: const Icon(Icons.qr_code_scanner_rounded, size: 20),
               ),
-            IconButton(
-              tooltip: 'Add profile or subscription',
-              onPressed: canImport ? importDialog : null,
-              icon: const Icon(Icons.add_rounded, size: 23),
-            ),
+            homeAddMenu(),
             subscriptionRefresh(compact: true),
           ],
           if (home)
@@ -441,6 +443,28 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
       ),
     );
   }
+
+  Widget homeAddMenu() => PopupMenuButton<_HomeAddAction>(
+    tooltip: 'Add profile or subscription',
+    icon: const Icon(Icons.add_rounded, size: 23),
+    enabled: canImport,
+    position: PopupMenuPosition.under,
+    onSelected: (action) => switch (action) {
+      _HomeAddAction.profile => importDialog(),
+      _HomeAddAction.subscription => addSubscriptionFromHome(),
+    },
+    itemBuilder: (_) => [
+      const PopupMenuItem(
+        value: _HomeAddAction.profile,
+        child: Text('Add profile'),
+      ),
+      PopupMenuItem(
+        value: _HomeAddAction.subscription,
+        enabled: !vpn.preview,
+        child: const Text('Add subscription'),
+      ),
+    ],
+  );
 
   Widget windowsMenu() => PopupMenuButton<int>(
     tooltip: 'Menu',
@@ -708,23 +732,105 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     if (mounted && message != null) toast(message);
   });
 
-  Widget fastestServerButton() => OutlinedButton.icon(
-    onPressed: canFindFastest ? findFastestServer : null,
-    style: OutlinedButton.styleFrom(
-      minimumSize: const Size.fromHeight(40),
+  Future<void> toggleSwitchFastest() => act(() async {
+    if (vpn.switchFastestEnabled) {
+      vpn.stopSwitchFastest();
+    } else {
+      await vpn.switchFastestServer();
+      final message = vpn.fastestServerMessage;
+      if (mounted && !vpn.switchFastestEnabled && message != null) {
+        toast(message);
+      }
+    }
+  });
+
+  Widget fastestServerActions() {
+    final active = vpn.switchFastestEnabled;
+    final buttonStyle = OutlinedButton.styleFrom(
+      minimumSize: const Size(0, 36),
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
       side: const BorderSide(color: Color(0xff2b3949)),
-    ),
-    icon: vpn.testingFastestServer
-        ? const SizedBox.square(
-            dimension: 16,
-            child: CircularProgressIndicator(strokeWidth: 2),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: OutlinedButton(
+                onPressed: canFindFastest ? findFastestServer : null,
+                style: buttonStyle,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    vpn.testingFastestServer && !active
+                        ? 'Testing servers…'
+                        : 'Fastest server',
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Tooltip(
+                message: active ? 'Turn off automatic server switching' : 'Switch automatically if the active server stops responding',
+                child: Semantics(
+                  toggled: active,
+                  child: OutlinedButton(
+                    onPressed: active || canFindFastest
+                        ? toggleSwitchFastest
+                        : null,
+                    style: active
+                        ? buttonStyle.copyWith(
+                            foregroundColor: const WidgetStatePropertyAll(
+                              green,
+                            ),
+                            side: const WidgetStatePropertyAll(
+                              BorderSide(color: green),
+                            ),
+                          )
+                        : buttonStyle,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (active) ...[
+                            const Icon(Icons.check_rounded, size: 14),
+                            const SizedBox(width: 4),
+                          ],
+                          const Text('Switch fastest'),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (active && vpn.testingFastestServer)
+          const Padding(
+            padding: EdgeInsets.only(left: 4),
+            child: Text(
+              'Testing servers…',
+              style: TextStyle(fontSize: 11, color: muted),
+            ),
           )
-        : const Icon(Icons.bolt_rounded, size: 17),
-    label: Text(
-      vpn.testingFastestServer ? 'Testing servers…' : 'Fastest server',
-    ),
-  );
+        else if (active && vpn.failoverMessage != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: Text(
+              vpn.failoverMessage!,
+              style: const TextStyle(fontSize: 11, color: muted),
+            ),
+          ),
+      ],
+    );
+  }
 
   Widget statusChip({bool compact = false}) => Tag(
     compact
@@ -788,7 +894,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
         ? vpn.connectionLatency?.message
         : null,
     latency: connected ? connectionDelay() : null,
-    fastestAction: vpn.profiles.isEmpty ? null : fastestServerButton(),
+    fastestAction: vpn.profiles.isEmpty ? null : fastestServerActions(),
     profile: vpn.connectionProfile,
     exitCountryCode: vpn.exitCountryCode,
     exitIpAddress: vpn.exitIpAddress,
@@ -805,7 +911,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
 
   Widget connectionDelay() => vpn.failoverInProgress
       ? const Text(
-          'Finding a reachable server…',
+          'Switching server…',
           style: TextStyle(fontSize: 11, color: muted),
         )
       : LatencyBadge(
@@ -871,15 +977,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
               icon: const Icon(Icons.speed_rounded, size: 18),
               label: Text(vpn.testingAllLatency ? 'Testing…' : 'Test all'),
             ),
-            OutlinedButton.icon(
-              onPressed: canFindFastest ? findFastestServer : null,
-              icon: const Icon(Icons.bolt_rounded, size: 18),
-              label: Text(
-                vpn.testingFastestServer
-                    ? 'Testing servers…'
-                    : 'Fastest server',
-              ),
-            ),
+            fastestServerActions(),
             FilledButton.icon(
               onPressed: canImport ? importDialog : null,
               icon: const Icon(Icons.add_rounded, size: 18),
@@ -1078,6 +1176,16 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
       if (mounted) setState(() => _readingQr = false);
     }
     if (text != null && mounted) await importDialog(initialText: text);
+  }
+
+  Future<void> addSubscriptionFromHome() async {
+    if (!canImport || vpn.preview) return;
+    final result = await showSubscriptionDialog(context);
+    if (!mounted || result == null) return;
+    await act(() async {
+      await vpn.addSubscription(name: result.name, url: result.url);
+      if (mounted) toast('Subscription added.');
+    });
   }
 
   Future<void> importDialog({String? initialText}) async {

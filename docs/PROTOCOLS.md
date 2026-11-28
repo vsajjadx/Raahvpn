@@ -24,7 +24,8 @@ These formats are supported by the bundled sing-box 1.14.4 engine and Raah adapt
 | Tailscale | JSON endpoint with `type: tailscale` | Use an auth key and prepared parameters. Interactive login and the Tailscale SSH server are outside this release. |
 | Tor | `tor://` or JSON with `type: tor` | The bundled Tor client carries TCP. |
 | IKEv2 / IPsec | JSON with `type: ikev2` | Uses EAP-MSCHAPv2 with a valid certificate or `psk` with `local_id`. ESP uses UDP encapsulation with NAT-T. |
-| L2TP / IPsec | `l2tp://user:password@host?psk=key` or JSON with `type: l2tp` | Requires an IPv4 peer with IKEv1 Main Mode, an IPsec pre-shared key, UDP NAT-T, AES-CBC/MODP-2048, and PPP MS-CHAPv2. Carries IPv4 TCP and UDP. The current implementation requires reconnection when the IPsec SA expires. |
+| L2TP / IPsec | `l2tp://user:password@host?psk=key` or JSON with `type: l2tp` | Requires an IPv4 peer with IKEv1 Main Mode, an IPsec pre-shared key, UDP NAT-T, AES-CBC/MODP-2048, and PPP MS-CHAPv2. Carries IPv4 TCP and UDP. Raah initiates key renewal based on the negotiated time limits. |
+| PPTP on Windows | `pptp://user:password@host` or standalone JSON with `type: pptp` | Uses Windows RAS with MS-CHAPv2 and MPPE over IPv4 on TCP 1723 and GRE. Requires All apps, Strict routing, default DNS and MTU, and bypass options off. The persistent Windows network protection toggle must be off. The adapter uses its own temporary traffic filters. |
 | SSTP | `sstp://user:password@host` or JSON | Requires valid TLS and MS-CHAPv2. Carries IPv4 TCP and UDP. |
 | SoftEther | `softether://user:password@host?hub=DEFAULT` or JSON | Requires valid TLS, a username and password, and a hub with DHCP. Carries IPv4 TCP and UDP. |
 | MASQUE | JSON with `type: masque` | CONNECT-IP over HTTP/3 is the default. CONNECT-UDP carries UDP. |
@@ -41,7 +42,7 @@ Subscriptions can return JSON or lists of recognized links, including supported 
 
 | Protocol | Status |
 | --- | --- |
-| PPTP | GRE requires system privileges on Android. The Windows package has no PPTP RAS adapter. |
+| PPTP on Android | Direct PPTP needs raw GRE access. Android does not expose it to ordinary VPN apps. |
 
 WebSocket, HTTP/2, gRPC, and Reality/TLS are transport or security options. Use the options specified by the server.
 
@@ -50,3 +51,5 @@ WebSocket, HTTP/2, gRPC, and Reality/TLS are transport or security options. Use 
 Raah accepts an outbound, a collection of `outbounds` or `endpoints`, or an advanced configuration. Raah creates the TUN interface and reserves `raah-*` tags. It places app routing, DNS interception, IPv6 handling, and split-routing decisions before imported rules. Compatible DNS and route settings are retained and can take precedence over the app's default DNS selection.
 
 Advanced JSON can define inbound listeners, direct routes, and endpoint state. Review configurations from trusted sources before connecting. WFP protection independently validates full-tunnel behavior. The [sing-box 1.14.4 source](https://github.com/SagerNet/sing-box/tree/v1.14.4) defines the pinned schema. Newer fields may appear in the [live configuration reference](https://sing-box.sagernet.org/configuration/).
+
+PPTP profiles use the Windows connection state. Real Delay, exit location, and automatic selection by measured delay are unavailable for PPTP profiles.

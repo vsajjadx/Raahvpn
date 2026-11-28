@@ -25,22 +25,25 @@ import (
 const engineVersion = "1.14.4"
 
 type Engine struct {
-	mu           sync.Mutex
-	eventMu      sync.Mutex
-	core         string
-	protection   func() bool
-	current      Status
-	generation   uint64
-	process      *exec.Cmd
-	job          *processJob
-	cancel       context.CancelFunc
-	directory    string
-	done         chan struct{}
-	appsMode     string
-	directBypass bool
-	closed       bool
-	latency      *latencySession
-	OnStatus     func(Status)
+	mu            sync.Mutex
+	eventMu       sync.Mutex
+	core          string
+	protection    func() bool
+	current       Status
+	generation    uint64
+	process       *exec.Cmd
+	job           *processJob
+	cancel        context.CancelFunc
+	directory     string
+	done          chan struct{}
+	appsMode      string
+	directBypass  bool
+	closed        bool
+	latency       *latencySession
+	pptp          *pptpSession
+	pptpProbe     sync.Once
+	pptpSupported bool
+	OnStatus      func(Status)
 }
 
 func NewEngine(corePath string, protection func() bool) *Engine {
@@ -50,9 +53,16 @@ func (e *Engine) Status() Status { e.mu.Lock(); defer e.mu.Unlock(); return e.cu
 func (e *Engine) ProtectionCompatible() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return (e.appsMode == "all" && !e.directBypass) || e.current.State == "disconnected" || e.current.State == "error"
+	return (e.pptp == nil && e.appsMode == "all" && !e.directBypass) || e.current.State == "disconnected" || e.current.State == "error"
 }
 func (e *Engine) Capabilities() map[string]any {
+	capabilities := e.coreCapabilities()
+	e.pptpProbe.Do(func() { e.pptpSupported = checkPPTPSupport() })
+	capabilities["supportsPptp"] = e.pptpSupported
+	return capabilities
+}
+
+func (e *Engine) coreCapabilities() map[string]any {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, e.core, "version")
@@ -76,7 +86,8 @@ func (e *Engine) publish(generation uint64, status Status) bool {
 	e.eventMu.Lock()
 	defer e.eventMu.Unlock()
 	e.mu.Lock()
-	if e.closed || e.generation != generation || (status.State == "connected" && !connectionReady(e.current.State, e.process != nil, e.done)) {
+	owned := e.process != nil || (e.pptp != nil && e.pptp.ctx.Err() == nil)
+	if e.closed || e.generation != generation || (status.State == "connected" && !connectionReady(e.current.State, owned, e.done)) {
 		e.mu.Unlock()
 		return false
 	}
@@ -99,9 +110,6 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 	if args.AppsMode != "all" && args.AppsMode != "include" && args.AppsMode != "exclude" {
 		return e.Status(), errors.New("Invalid routing mode.")
 	}
-	if e.protection != nil && e.protection() && args.AppsMode != "all" {
-		return e.Status(), errors.New("Select All apps to use persistent network protection.")
-	}
 	if len(args.Config) > 2*1024*1024 {
 		return e.Status(), errors.New("The configuration is too large.")
 	}
@@ -109,17 +117,28 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 	if json.Unmarshal([]byte(args.Config), &config) != nil || config == nil {
 		return e.Status(), errors.New("Invalid JSON configuration.")
 	}
+	protected := e.protection != nil && e.protection()
+	settings, pptp, err := parsePPTPConfig(config, args.AppsMode, args.Packages, protected)
+	if pptp {
+		if err != nil {
+			return e.Status(), err
+		}
+		return e.connectPPTP(ctx, settings)
+	}
+	if protected && args.AppsMode != "all" {
+		return e.Status(), errors.New("Select All apps to use persistent network protection.")
+	}
 	if !managedTun(config) {
 		return e.Status(), errors.New("Invalid Raah-managed tunnel configuration.")
 	}
 	if unsafeEngineConfig(config) {
 		return e.Status(), errors.New("Configurations cannot run external executables.")
 	}
-	if e.protection != nil && e.protection() && directRouting(config) {
+	if protected && directRouting(config) {
 		return e.Status(), errors.New("Use a full tunnel without direct routes for persistent network protection.")
 	}
 	e.mu.Lock()
-	if e.closed || e.current.State == "connecting" || e.current.State == "connected" || e.current.State == "disconnecting" {
+	if e.closed || e.pptp != nil || e.current.State == "connecting" || e.current.State == "connected" || e.current.State == "disconnecting" {
 		e.mu.Unlock()
 		return e.Status(), errors.New("The engine is busy with another operation.")
 	}
@@ -150,7 +169,7 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 		}
 	}()
 	fail := func(message string) (Status, error) { err := e.fail(g, message); return e.Status(), err }
-	if caps := e.Capabilities(); caps["available"] != true {
+	if caps := e.coreCapabilities(); caps["available"] != true {
 		message, _ := caps["message"].(string)
 		if message == "" {
 			message = "A compatible VPN engine is unavailable."
@@ -315,6 +334,16 @@ func (e *Engine) Connect(ctx context.Context, args ConnectArgs) (Status, error) 
 }
 func (e *Engine) Disconnect() (Status, error) {
 	e.mu.Lock()
+	if session := e.pptp; session != nil {
+		e.mu.Unlock()
+		session.cancel()
+		select {
+		case <-session.done:
+			return e.Status(), nil
+		case <-time.After(10 * time.Second):
+			return e.Status(), errors.New("Windows is still disconnecting PPTP. Traffic remains protected while it stops.")
+		}
+	}
 	if e.current.State == "disconnecting" {
 		s := e.current
 		e.mu.Unlock()
@@ -352,7 +381,23 @@ func (e *Engine) Disconnect() (Status, error) {
 	e.publish(g, status)
 	return status, nil
 }
-func (e *Engine) Close() { _, _ = e.Disconnect(); e.mu.Lock(); e.closed = true; e.mu.Unlock() }
+func (e *Engine) Close() {
+	e.mu.Lock()
+	if session := e.pptp; session != nil {
+		e.closed = true
+		e.mu.Unlock()
+		session.cancel()
+		// Keep the dynamic guard alive on normal process shutdown until
+		// the RAS handle is gone. The RPC Disconnect has its own timeout.
+		<-session.done
+		return
+	}
+	e.mu.Unlock()
+	_, _ = e.Disconnect()
+	e.mu.Lock()
+	e.closed = true
+	e.mu.Unlock()
+}
 
 func (e *Engine) ProbeLatency(ctx context.Context, args LatencyArgs) LatencyResult {
 	if !args.Connected {
@@ -362,16 +407,24 @@ func (e *Engine) ProbeLatency(ctx context.Context, args LatencyArgs) LatencyResu
 		return e.probeCandidateLatency(ctx, args.Config)
 	}
 	e.mu.Lock()
-	session, generation := e.latency, e.generation
+	session, generation, pptp := e.latency, e.generation, e.pptp
 	active := !e.closed && e.current.State == "connected"
 	e.mu.Unlock()
 	if !active {
 		return args.unavailable()
 	}
+	if pptp != nil {
+		return pptpUnavailable(args.Locate)
+	}
 	var result LatencyResult
 	if args.Locate {
 		result = session.locate(ctx)
 	} else {
+		if args.Quick {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+		}
 		result = session.probe(ctx)
 	}
 	e.mu.Lock()

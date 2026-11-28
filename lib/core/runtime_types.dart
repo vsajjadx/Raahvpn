@@ -50,17 +50,20 @@ class EngineCapabilities {
     required this.available,
     this.version,
     this.message,
+    this.supportsPptp = false,
   });
 
   final bool available;
   final String? version;
   final String? message;
+  final bool supportsPptp;
 
   factory EngineCapabilities.fromMap(Map<Object?, Object?> value) =>
       EngineCapabilities(
         available: value['available'] == true,
         version: value['version']?.toString(),
         message: value['message']?.toString(),
+        supportsPptp: value['supportsPptp'] == true,
       );
 }
 

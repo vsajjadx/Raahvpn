@@ -81,6 +81,48 @@ void main() {
     );
   });
 
+  test('PPTP prepares only a standalone Windows connection', () {
+    final profile = ProfileImporter.parse(
+      'pptp://alice:p%40ss@vpn.example.com#Office',
+    ).single;
+    expect(profile.protocol, 'pptp');
+    expect(profile.port, 1723);
+    expect(
+      ConfigBuilder.build(profile, const VpnSettings(), platform: 'windows'),
+      {
+        'outbounds': [
+          {
+            'type': 'pptp',
+            'server': 'vpn.example.com',
+            'server_port': 1723,
+            'username': 'alice',
+            'password': 'p@ss',
+          },
+        ],
+      },
+    );
+    expect(
+      () => ConfigBuilder.build(
+        profile,
+        const VpnSettings(),
+        platform: 'android',
+      ),
+      throwsFormatException,
+    );
+    expect(
+      () => ConfigBuilder.build(
+        profile,
+        const VpnSettings(bypassLan: true),
+        platform: 'windows',
+      ),
+      throwsFormatException,
+    );
+    expect(
+      () => ProfileImporter.parse('pptp://alice:pass@vpn.example.com:443'),
+      throwsFormatException,
+    );
+  });
+
   test('VLESS accepts explicit no header without inventing a transport', () {
     final profiles = ProfileImporter.parse(
       base64Encode(

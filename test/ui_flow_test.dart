@@ -21,61 +21,81 @@ void main() {
     FlutterSecureStorage.setMockInitialValues({});
   });
 
-  testWidgets('home QR and add shortcuts use the shared importer', (
-    tester,
-  ) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    const camera = MethodChannel('dev.raah.vpn/qr_import');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    const scanned = 'trojan://fixture@scanned.example:443#Scanned';
-    messenger.setMockMethodCallHandler(camera, (call) async {
-      expect(call.method, 'scan');
-      return scanned;
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(camera, null));
-    final controller = VpnController(
-      runtime: PreviewVpnRuntime(),
-      subscriptionFetcher: (url) async {
-        expect(url, 'https://profiles.example/sub');
-        return const SubscriptionResponse(
-          'trojan://fixture@provider.example:443#Provider',
-        );
-      },
-    );
-    await tester.pumpWidget(RaahApp(controller: controller));
-    await tester.pumpAndSettle();
+  testWidgets(
+    'Android home add menu opens the profile and subscription forms',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      const camera = MethodChannel('dev.raah.vpn/qr_import');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const scanned = 'trojan://fixture@scanned.example:443#Scanned';
+      messenger.setMockMethodCallHandler(camera, (call) async {
+        expect(call.method, 'scan');
+        return scanned;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(camera, null));
+      final controller = VpnController(
+        runtime: PreviewVpnRuntime(),
+        subscriptionFetcher: (url) async {
+          expect(url, 'https://profiles.example/sub');
+          return const SubscriptionResponse(
+            'trojan://fixture@provider.example:443#Provider',
+          );
+        },
+      );
+      await tester.pumpWidget(RaahApp(controller: controller));
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.byTooltip('Import QR code').hitTestable());
-    await tester.pumpAndSettle();
-    expect(find.text('Choose QR image'), findsOneWidget);
-    await tester.tap(find.text('Scan QR code'));
-    await tester.pumpAndSettle();
-    expect(controller.profiles, isEmpty);
-    final input = find
-        .descendant(
-          of: find.byType(ImportDialog),
-          matching: find.byType(TextField),
-        )
-        .last;
-    expect(tester.widget<TextField>(input).controller!.text, scanned);
-    await tester.tap(find.widgetWithText(FilledButton, 'Add profile'));
-    await tester.pumpAndSettle();
-    expect(controller.profiles.single.name, 'Scanned');
+      await tester.tap(find.byTooltip('Import QR code').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('Choose QR image'), findsOneWidget);
+      await tester.tap(find.text('Scan QR code'));
+      await tester.pumpAndSettle();
+      expect(controller.profiles, isEmpty);
+      final input = find
+          .descendant(
+            of: find.byType(ImportDialog),
+            matching: find.byType(TextField),
+          )
+          .last;
+      expect(tester.widget<TextField>(input).controller!.text, scanned);
+      await tester.tap(find.widgetWithText(FilledButton, 'Add profile'));
+      await tester.pumpAndSettle();
+      expect(controller.profiles.single.name, 'Scanned');
 
-    await tester.tap(
-      find.byTooltip('Add profile or subscription').hitTestable(),
-    );
-    await tester.pumpAndSettle();
-    await tester.enterText(input, 'https://profiles.example/sub#Manual');
-    await tester.tap(find.widgetWithText(FilledButton, 'Add profile'));
-    await tester.pumpAndSettle();
-    expect(controller.subscriptions.single.name, 'Manual');
-    expect(controller.profiles.map((p) => p.name), ['Scanned', 'Provider']);
-    await tester.pumpWidget(const SizedBox());
-    controller.dispose();
-  });
+      await tester.tap(
+        find.byTooltip('Add profile or subscription').hitTestable(),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Add subscription').hitTestable(), findsOneWidget);
+      await tester.tap(find.text('Add profile').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.byType(ImportDialog), findsOneWidget);
+      await tester.tap(find.byTooltip('Close').hitTestable());
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byTooltip('Add profile or subscription').hitTestable(),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add subscription').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.byType(ImportDialog), findsNothing);
+      final fields = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(fields.first, 'Manual');
+      await tester.enterText(fields.last, 'https://profiles.example/sub');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+      expect(controller.subscriptions.single.name, 'Manual');
+      expect(controller.profiles.map((p) => p.name), ['Scanned', 'Provider']);
+      await tester.pumpWidget(const SizedBox());
+      controller.dispose();
+    },
+  );
 
   testWidgets('import, select, rename, unavailable engine and delete profile', (
     tester,

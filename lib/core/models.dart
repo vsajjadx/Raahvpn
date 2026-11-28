@@ -32,7 +32,6 @@ class VpnSettings {
     this.customDns = 'https://1.1.1.1/dns-query',
     this.mtu = 1500,
     this.strictRoute = true,
-    this.autoFailover = true,
   });
   final RoutingMode routingMode;
   final List<AppRule> apps;
@@ -43,7 +42,6 @@ class VpnSettings {
   final String customDns;
   final int mtu;
   final bool strictRoute;
-  final bool autoFailover;
 
   bool get usesDirectRouting =>
       routingMode != RoutingMode.all || bypassLan || bypassIran;
@@ -58,7 +56,6 @@ class VpnSettings {
     String? customDns,
     int? mtu,
     bool? strictRoute,
-    bool? autoFailover,
   }) => VpnSettings(
     routingMode: routingMode ?? this.routingMode,
     apps: apps ?? this.apps,
@@ -69,7 +66,6 @@ class VpnSettings {
     customDns: customDns ?? this.customDns,
     mtu: mtu ?? this.mtu,
     strictRoute: strictRoute ?? this.strictRoute,
-    autoFailover: autoFailover ?? this.autoFailover,
   );
   Map<String, dynamic> toJson() => {
     'routingMode': routingMode.name,
@@ -81,7 +77,6 @@ class VpnSettings {
     'customDns': customDns,
     'mtu': mtu,
     'strictRoute': strictRoute,
-    'autoFailover': autoFailover,
   };
   factory VpnSettings.fromJson(Map<String, dynamic> json) => VpnSettings(
     routingMode: RoutingMode.values.firstWhere(
@@ -101,7 +96,6 @@ class VpnSettings {
     customDns: json['customDns'] as String? ?? 'https://1.1.1.1/dns-query',
     mtu: json['mtu'] as int? ?? 1500,
     strictRoute: json['strictRoute'] as bool? ?? true,
-    autoFailover: json['autoFailover'] as bool? ?? true,
   );
 }
 

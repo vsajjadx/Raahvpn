@@ -85,16 +85,18 @@ index 0000000..7a80019
 +SOFTWARE.
 diff --git a/protocol/l2tp/internal/PROVENANCE.md b/protocol/l2tp/internal/PROVENANCE.md
 new file mode 100644
-index 0000000..76ae693
+index 0000000..65251d8
 --- /dev/null
 +++ b/protocol/l2tp/internal/PROVENANCE.md
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,8 @@
 +Go protocol sources derived from [veepin](https://github.com/xen0bit/veepin)
 +at commit bcac1789f0a7eaa7687b2777d6d6765fb87158e0. See LICENSE for the MIT
 +license and upstream copyright. The imported packages implement IKEv1,
 +UDP-encapsulated ESP, L2TP and PPP. RAAH adapted the client to a supplied
 +packet socket and a userspace IP stack, with AES-CBC ESP transforms selected
 +directly for the IKEv1 proposals.
++RAAH also added initiator-driven IKE and ESP SA renewal over the same socket,
++preserving the L2TP/PPP link while replacing the IPsec keys.
 diff --git a/protocol/l2tp/internal/cryptoutil/aead.go b/protocol/l2tp/internal/cryptoutil/aead.go
 new file mode 100644
 index 0000000..57b9105
@@ -1366,10 +1368,10 @@ index 0000000..aef45a3
 +var _ = subtle.ConstantTimeCompare
 diff --git a/protocol/l2tp/internal/ikev1/aggressive.go b/protocol/l2tp/internal/ikev1/aggressive.go
 new file mode 100644
-index 0000000..1dade98
+index 0000000..fcd2ec9
 --- /dev/null
 +++ b/protocol/l2tp/internal/ikev1/aggressive.go
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,303 @@
 +package ikev1
 +
 +// Aggressive Mode (RFC 2409 section 5.4): phase 1 in three messages instead of
@@ -1395,6 +1397,7 @@ index 0000000..1dade98
 +import (
 +	"fmt"
 +	"net"
++	"time"
 +)
 +
 +// keyIDIdentity is the phase-1 identity Aggressive Mode carries for a
@@ -1636,6 +1639,7 @@ index 0000000..1dade98
 +// XAuth, then Mode-Config, then Quick Mode. A profile with neither — L2TP —
 +// goes straight to Quick Mode, which is what Main Mode has always done.
 +func (s *Session) afterPhase1() error {
++	s.phase1Expires = time.Now().Add(time.Duration(s.prop.lifeSeconds) * time.Second)
 +	if s.cfg.Role == Initiator {
 +		switch {
 +		case s.cfg.XAuth != nil:
@@ -2594,16 +2598,17 @@ index 0000000..236cdc8
 +func withNum(p espProposal, _ uint8) espProposal { return p }
 diff --git a/protocol/l2tp/internal/ikev1/helpers.go b/protocol/l2tp/internal/ikev1/helpers.go
 new file mode 100644
-index 0000000..4222f18
+index 0000000..bdd2f9f
 --- /dev/null
 +++ b/protocol/l2tp/internal/ikev1/helpers.go
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,255 @@
 +package ikev1
 +
 +import (
 +	"crypto/rand"
 +	"encoding/binary"
 +	"fmt"
++	"time"
 +)
 +
 +func randRead(b []byte) (int, error) { return rand.Read(b) }
@@ -2680,9 +2685,14 @@ index 0000000..4222f18
 +	outKM := s.keys.keymat(protoESP, be32(s.outSPI), s.qmNi, s.qmNr, total)
 +	inKM := s.keys.keymat(protoESP, be32(s.inSPI), s.qmNi, s.qmNr, total)
 +
++	expires := time.Now().Add(time.Duration(s.esp.lifeSeconds) * time.Second)
++	if s.phase1Expires.Before(expires) {
++		expires = s.phase1Expires
++	}
 +	r := Result{
 +		EncrID: encrID, EncrKeyLn: keyLn, IntegID: integID,
-+		OutSPI: s.outSPI, InSPI: s.inSPI, NATT: s.floated,
++		Expires: expires,
++		OutSPI:  s.outSPI, InSPI: s.inSPI, NATT: s.floated,
 +		OutEncKey: outKM[:encKeyLen], OutIntegKey: outKM[encKeyLen:],
 +		InEncKey: inKM[:encKeyLen], InIntegKey: inKM[encKeyLen:],
 +		Tunnel:  s.cfg.Phase2 == Phase2RemoteAccess,
@@ -2705,8 +2715,8 @@ index 0000000..4222f18
 +		encap = encapUDPTunnel
 +	}
 +	return []espProposal{
-+		{transformID: espTransformAES, keyBits: 256, authAlg: authHMACSHA2256, encap: encap, lifeSeconds: 3600},
-+		{transformID: espTransformAES, keyBits: 256, authAlg: authHMACSHA, encap: encap, lifeSeconds: 3600},
++		{transformID: espTransformAES, keyBits: 256, authAlg: authHMACSHA2256, encap: encap, lifeSeconds: defaultSALifetime},
++		{transformID: espTransformAES, keyBits: 256, authAlg: authHMACSHA, encap: encap, lifeSeconds: defaultSALifetime},
 +	}
 +}
 +
@@ -2742,7 +2752,37 @@ index 0000000..4222f18
 +		return ikeProposal{}, false
 +	}
 +	kb, _ := basicAttrOf(attrs, attrKeyLength)
-+	return ikeProposal{encr: enc, keyBits: kb, hash: hsh, group: grp, auth: auth, lifeSeconds: 3600}, true
++	return ikeProposal{encr: enc, keyBits: kb, hash: hsh, group: grp, auth: auth, lifeSeconds: lifetimeSeconds(attrs, attrLifeType, attrLifeDuration)}, true
++}
++
++// lifetimeSeconds caps the time-based lifetime at the value we offer. The
++// type and duration attributes are paired in order, since a peer may also
++// offer a volume limit. Basic and variable-width durations are both common.
++func lifetimeSeconds(attrs []attr, lifeType, lifeDuration uint16) uint32 {
++	limit := uint32(defaultSALifetime)
++	var seconds bool
++	for _, a := range attrs {
++		switch a.typ {
++		case lifeType:
++			unit, _ := attrUint16(a)
++			seconds = unit == lifeTypeSeconds
++		case lifeDuration:
++			if seconds {
++				var n uint64
++				for _, digit := range a.value {
++					n = n<<8 | uint64(digit)
++					if n >= uint64(limit) {
++						break
++					}
++				}
++				if n > 0 && n < uint64(limit) {
++					limit = uint32(n)
++				}
++			}
++			seconds = false
++		}
++	}
++	return limit
 +}
 +
 +// supportedIKE reports whether a phase-1 proposal is one this session will use.
@@ -2775,7 +2815,7 @@ index 0000000..4222f18
 +	}
 +	encap, _ := basicAttrOf(attrs, ipsecAttrEncapMode)
 +	kb, _ := basicAttrOf(attrs, ipsecAttrKeyLength)
-+	return espProposal{transformID: transformID, keyBits: kb, authAlg: auth, encap: encap, lifeSeconds: 3600}, true
++	return espProposal{transformID: transformID, keyBits: kb, authAlg: auth, encap: encap, lifeSeconds: lifetimeSeconds(attrs, ipsecAttrLifeType, ipsecAttrLifeDuration)}, true
 +}
 +
 +// supportedESP reports whether a phase-2 proposal matches the profile. The
@@ -2992,6 +3032,29 @@ index 0000000..87674fa
 +		out = append(out, part...)
 +	}
 +	return out
++}
+diff --git a/protocol/l2tp/internal/ikev1/lifetime_test.go b/protocol/l2tp/internal/ikev1/lifetime_test.go
+new file mode 100644
+index 0000000..e1dbde9
+--- /dev/null
++++ b/protocol/l2tp/internal/ikev1/lifetime_test.go
+@@ -0,0 +1,17 @@
++package ikev1
++
++import "testing"
++
++func TestRaahL2TPLifetimeUsesShortestAdvertisedTimeLimit(t *testing.T) {
++	attrs := []attr{
++		basicAttr(ipsecAttrLifeType, 2), // kilobytes
++		basicAttr(ipsecAttrLifeDuration, 20),
++		basicAttr(ipsecAttrLifeType, lifeTypeSeconds),
++		varAttr(ipsecAttrLifeDuration, be32(4_000)),
++		basicAttr(ipsecAttrLifeType, lifeTypeSeconds),
++		basicAttr(ipsecAttrLifeDuration, 60),
++	}
++	if got := lifetimeSeconds(attrs, ipsecAttrLifeType, ipsecAttrLifeDuration); got != 60 {
++		t.Fatalf("lifetime = %d, want 60 seconds", got)
++	}
 +}
 diff --git a/protocol/l2tp/internal/ikev1/natt.go b/protocol/l2tp/internal/ikev1/natt.go
 new file mode 100644
@@ -3464,16 +3527,18 @@ index 0000000..c9cdd16
 +}
 diff --git a/protocol/l2tp/internal/ikev1/sa.go b/protocol/l2tp/internal/ikev1/sa.go
 new file mode 100644
-index 0000000..28105da
+index 0000000..46a29ce
 --- /dev/null
 +++ b/protocol/l2tp/internal/ikev1/sa.go
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,208 @@
 +package ikev1
 +
 +import (
 +	"encoding/binary"
 +	"fmt"
 +)
++
++const defaultSALifetime = 3600
 +
 +// ikeProposal is a phase-1 (IKE SA) cipher suite. veepin pins a small set — the
 +// initiator offers them in preference order and the responder selects the first
@@ -3497,8 +3562,8 @@ index 0000000..28105da
 +// XAUTHInitPreShared where extended authentication follows phase 1.
 +func defaultIKEProposals(auth uint16) []ikeProposal {
 +	return []ikeProposal{
-+		{encr: encrAES, keyBits: 256, hash: hashSHA2256, group: groupMODP2048, auth: auth, lifeSeconds: 3600},
-+		{encr: encrAES, keyBits: 256, hash: hashSHA, group: groupMODP2048, auth: auth, lifeSeconds: 3600},
++		{encr: encrAES, keyBits: 256, hash: hashSHA2256, group: groupMODP2048, auth: auth, lifeSeconds: defaultSALifetime},
++		{encr: encrAES, keyBits: 256, hash: hashSHA, group: groupMODP2048, auth: auth, lifeSeconds: defaultSALifetime},
 +	}
 +}
 +
@@ -3676,13 +3741,14 @@ index 0000000..28105da
 +}
 diff --git a/protocol/l2tp/internal/ikev1/session.go b/protocol/l2tp/internal/ikev1/session.go
 new file mode 100644
-index 0000000..4cff4f4
+index 0000000..e45adcf
 --- /dev/null
 +++ b/protocol/l2tp/internal/ikev1/session.go
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,528 @@
 +package ikev1
 +
 +import (
++	"bytes"
 +	"crypto/rand"
 +	"crypto/subtle"
 +	"encoding/binary"
@@ -3729,6 +3795,9 @@ index 0000000..4cff4f4
 +	EncrID    uint16 // ESP encryption transform (IKEv2 ID)
 +	EncrKeyLn uint16 // encryption key length in bits
 +	IntegID   uint16 // ESP integrity transform (IKEv2 ID)
++
++	// Expires is the earlier negotiated time limit for the IKE and ESP SAs.
++	Expires time.Time
 +
 +	OutSPI, InSPI          uint32
 +	OutEncKey, OutIntegKey []byte
@@ -3904,6 +3973,7 @@ index 0000000..4cff4f4
 +	ni, nr            []byte // initiator, responder phase-1 nonces
 +	saBodyI           []byte // initiator's SA payload body, for HASH_I/HASH_R
 +	keys              *phase1
++	phase1Expires     time.Time
 +	// psk is the key phase 1 authenticates with: cfg.PSK, or whatever PSKFor
 +	// returned for the group identity Aggressive Mode carried.
 +	psk []byte
@@ -3937,6 +4007,12 @@ index 0000000..4cff4f4
 +	qmNi, qmNr []byte
 +	inSPI      uint32 // our inbound ESP SPI
 +	outSPI     uint32 // peer's inbound ESP SPI (stamped on our outbound ESP)
++
++	// Keep the final flight briefly. Quick Mode has no fourth message, so
++	// repeating QM3 in response to an exact authenticated QM2 retransmission
++	// is how the responder recovers when QM3 is lost.
++	finalQM2     []byte
++	finalQM3Ends time.Time
 +
 +	// Retransmission of the last message we sent. lastSentNATT pins it to the
 +	// port it originally went out on: the responder floats immediately after
@@ -4010,9 +4086,22 @@ index 0000000..4cff4f4
 +	if err != nil {
 +		return false
 +	}
-+	// An established session still has one live exchange: the Informational one
-+	// carrying dead-peer detection. Everything else after phase 2 is ignored.
++	if s.cfg.Role == Initiator && h.initCookie != s.initCookie ||
++		s.respCookie != ([8]byte{}) && h.respCookie != s.respCookie {
++		return false
++	}
++	// Other exchanges can interleave with Quick Mode. Only its authenticated
++	// response on the expected message ID can advance the pending negotiation.
++	if s.state == stWaitQM2 && h.exchange == exchangeQuick &&
++		(h.messageID != s.qmMsgID || h.flags&flagEncryption == 0) {
++		return false
++	}
 +	if s.state == stDone {
++		if h.exchange == exchangeQuick && time.Now().Before(s.finalQM3Ends) &&
++			bytes.Equal(pkt, s.finalQM2) {
++			_ = s.cfg.Send(s.lastSent, s.lastSentNATT)
++			return true
++		}
 +		if h.exchange == exchangeInformational && h.flags&flagEncryption != 0 {
 +			if derr := s.handleDPD(h, first, rest); derr != nil {
 +				s.logger.Printf("ikev1: DPD: %v", derr)
@@ -4022,8 +4111,12 @@ index 0000000..4cff4f4
 +		}
 +		return false
 +	}
++	previous := s.state
 +	if err := s.dispatch(h, first, rest); err != nil {
 +		s.failLocked(err)
++	} else if previous == stWaitQM2 && s.state == stDone {
++		s.finalQM2 = append([]byte(nil), pkt...)
++		s.finalQM3Ends = time.Now().Add(30 * time.Second)
 +	}
 +	return false
 +}
@@ -4170,7 +4263,15 @@ index 0000000..4cff4f4
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
 +	s.state = stFailed
++	s.finalQM2 = nil
 +	s.advance()
++}
++
++// MatchesInitiatorCookie identifies the exchange sharing a NAT-T socket.
++func (s *Session) MatchesInitiatorCookie(cookie [8]byte) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.state != stInit && s.state != stFailed && s.initCookie == cookie
 +}
 diff --git a/protocol/l2tp/internal/ikev1/transaction.go b/protocol/l2tp/internal/ikev1/transaction.go
 new file mode 100644
@@ -4619,18 +4720,20 @@ index 0000000..0fc7d41
 +}
 diff --git a/protocol/l2tp/internal/l2tp/client.go b/protocol/l2tp/internal/l2tp/client.go
 new file mode 100644
-index 0000000..9ef847b
+index 0000000..5e9a2ed
 --- /dev/null
 +++ b/protocol/l2tp/internal/l2tp/client.go
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,381 @@
 +package l2tp
 +
 +import (
 +	"context"
++	"encoding/binary"
 +	"errors"
 +	"fmt"
 +	"net"
 +	"sync"
++	"time"
 +
 +	"github.com/sagernet/sing-box/protocol/l2tp/internal/esp"
 +	"github.com/sagernet/sing-box/protocol/l2tp/internal/ikev1"
@@ -4679,14 +4782,18 @@ index 0000000..9ef847b
 +	ikeAddr  *net.UDPAddr // peer's IKE port, used until the float
 +	nattAddr *net.UDPAddr // peer's NAT-T port: IKE after the float, and all ESP
 +
-+	localIP net.IP
-+	ike     *ikev1.Session
-+
-+	mu     sync.Mutex
-+	sa     *esp.SA
-+	tunnel *Tunnel
-+	ppp    *ppp.Session
-+	closed bool
++	mu            sync.Mutex
++	ike           *ikev1.Session
++	pending       *exchange
++	previousIKE   *ikev1.Session
++	sa            *esp.SA
++	previousSA    *esp.SA
++	previousUntil time.Time
++	expires       time.Time
++	renewAt       time.Time
++	tunnel        *Tunnel
++	ppp           *ppp.Session
++	closed        bool
 +
 +	upCh     chan NetConfig
 +	done     chan struct{}
@@ -4712,25 +4819,9 @@ index 0000000..9ef847b
 +		logger:   logger,
 +		ikeAddr:  &net.UDPAddr{IP: cfg.ServerIP, Port: ikePort},
 +		nattAddr: &net.UDPAddr{IP: cfg.ServerIP, Port: natt},
-+		localIP:  cfg.LocalIP,
 +		upCh:     make(chan NetConfig, 1),
 +		done:     make(chan struct{}),
 +	}
-+	var localPort uint16
-+	if la, ok := conn.LocalAddr().(*net.UDPAddr); ok {
-+		localPort = uint16(la.Port)
-+	}
-+	c.ike = ikev1.NewSession(ikev1.Config{
-+		Role:      ikev1.Initiator,
-+		PSK:       cfg.PSK,
-+		LocalIP:   c.localIP,
-+		PeerIP:    cfg.ServerIP,
-+		LocalPort: localPort,
-+		PeerPort:  uint16(ikePort),
-+		Send:      c.sendIKE,
-+		Handler:   c,
-+		Logger:    logger,
-+	})
 +	return c
 +}
 +
@@ -4750,7 +4841,10 @@ index 0000000..9ef847b
 +// returns the assigned inner addressing once IPCP completes.
 +func (c *Client) Handshake(ctx context.Context) (NetConfig, error) {
 +	go c.recvLoop()
-+	c.ike.Start()
++	if err := c.negotiate(ctx, false); err != nil {
++		_ = c.Close()
++		return NetConfig{}, err
++	}
 +	select {
 +	case nc := <-c.upCh:
 +		return nc, nil
@@ -4791,10 +4885,19 @@ index 0000000..9ef847b
 +	c.fail(nil)
 +	<-c.done
 +	// The handlers report failures while holding their state-machine locks.
-+	c.ike.Stop()
 +	c.mu.Lock()
 +	pppSession, tunnel := c.ppp, c.tunnel
++	ike, previousIKE, pending := c.ike, c.previousIKE, c.pending
 +	c.mu.Unlock()
++	if ike != nil {
++		ike.Stop()
++	}
++	if previousIKE != nil {
++		previousIKE.Stop()
++	}
++	if pending != nil {
++		pending.ike.Stop()
++	}
 +	if pppSession != nil {
 +		pppSession.Stop()
 +	}
@@ -4836,19 +4939,49 @@ index 0000000..9ef847b
 +		packet := buffer[:n]
 +		if from.Port == c.nattAddr.Port {
 +			if message, ok := isIKE(packet); ok {
-+				c.ike.HandleInbound(append([]byte(nil), message...))
++				c.handleIKE(message)
 +			} else {
 +				c.handleESP(packet)
 +			}
 +		} else if from.Port == c.ikeAddr.Port {
-+			c.ike.HandleInbound(append([]byte(nil), packet...))
++			c.handleIKE(packet)
 +		}
++	}
++}
++
++func (c *Client) handleIKE(packet []byte) {
++	cookie, ok := ikev1.InitiatorCookie(packet)
++	if !ok {
++		return
++	}
++	c.mu.Lock()
++	active, previous, pending := c.ike, c.previousIKE, c.pending
++	if time.Now().After(c.previousUntil) {
++		previous = nil
++	}
++	c.mu.Unlock()
++
++	if pending != nil && pending.ike.MatchesInitiatorCookie(cookie) {
++		pending.ike.HandleInbound(packet)
++	} else if active != nil && active.MatchesInitiatorCookie(cookie) {
++		active.HandleInbound(packet)
++	} else if previous != nil && previous.MatchesInitiatorCookie(cookie) {
++		previous.HandleInbound(packet)
 +	}
 +}
 +
 +func (c *Client) handleESP(pkt []byte) {
 +	c.mu.Lock()
 +	sa, tun := c.sa, c.tunnel
++	now := time.Now()
++	if len(pkt) >= 4 && sa != nil && sa.SPIIn != binary.BigEndian.Uint32(pkt) {
++		sa = nil
++		if now.Before(c.previousUntil) {
++			sa = c.previousSA
++		}
++	} else if !now.Before(c.expires) {
++		sa = nil
++	}
 +	c.mu.Unlock()
 +	if sa == nil || tun == nil {
 +		return
@@ -4862,28 +4995,10 @@ index 0000000..9ef847b
 +	}
 +}
 +
-+// --- ikev1.Handler ---
-+
-+func (c *Client) Established(r ikev1.Result) {
-+	c.mu.Lock()
-+	if c.closed {
-+		c.mu.Unlock()
-+		return
-+	}
-+	c.sa = newESPSA(r)
-+	c.tunnel = NewTunnel(RoleLAC, c.espSend, c)
-+	tun := c.tunnel
-+	c.mu.Unlock()
-+	c.logger.Printf("l2tp: IPsec SA established, starting L2TP tunnel")
-+	tun.Start()
-+}
-+
-+func (c *Client) Failed(err error) { c.fail(fmt.Errorf("l2tp: IKE: %w", err)) }
-+
 +// espSend wraps an L2TP datagram in a transport-mode ESP packet and sends it.
 +func (c *Client) espSend(l2tp []byte) error {
 +	c.mu.Lock()
-+	sa, closed := c.sa, c.closed
++	sa, closed := c.sa, c.closed || !time.Now().Before(c.expires)
 +	c.mu.Unlock()
 +	if closed || sa == nil {
 +		return errors.New("l2tp: ESP SA not ready")
@@ -4992,10 +5107,10 @@ index 0000000..9ef847b
 +}
 diff --git a/protocol/l2tp/internal/l2tp/client_test.go b/protocol/l2tp/internal/l2tp/client_test.go
 new file mode 100644
-index 0000000..989ad26
+index 0000000..5ca8726
 --- /dev/null
 +++ b/protocol/l2tp/internal/l2tp/client_test.go
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,188 @@
 +package l2tp
 +
 +import (
@@ -5003,19 +5118,21 @@ index 0000000..989ad26
 +	"errors"
 +	"net"
 +	"os"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +)
 +
 +// The fixture uses an independent L2TP/IPsec server, such as SoftEther. It
 +// should have UDP 500/4500 enabled, an IP address pool, and MS-CHAPv2 enabled.
-+func TestRaahL2TPAgainstFixture(t *testing.T) {
++func fixtureClient(t *testing.T, wrap func(net.PacketConn) net.PacketConn) (*Client, context.Context) {
++	t.Helper()
 +	server := net.ParseIP(os.Getenv("RAAH_L2TP_FIXTURE_IPV4")).To4()
 +	if server == nil {
 +		t.Skip("set RAAH_L2TP_FIXTURE_IPV4 to run the L2TP/IPsec fixture")
 +	}
 +	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-+	defer cancel()
++	t.Cleanup(cancel)
 +	probe, err := (&net.Dialer{}).DialContext(ctx, "udp4", (&net.UDPAddr{IP: server, Port: 500}).String())
 +	if err != nil {
 +		t.Fatal(err)
@@ -5026,13 +5143,22 @@ index 0000000..989ad26
 +	if err != nil {
 +		t.Fatal(err)
 +	}
-+	client := NewClient(conn, ClientConfig{
++	var socket net.PacketConn = conn
++	if wrap != nil {
++		socket = wrap(conn)
++	}
++	client := NewClient(socket, ClientConfig{
 +		ServerIP: server, LocalIP: local,
 +		PSK:      []byte(os.Getenv("RAAH_L2TP_FIXTURE_PSK")),
 +		Username: os.Getenv("RAAH_L2TP_FIXTURE_USERNAME"),
 +		Password: os.Getenv("RAAH_L2TP_FIXTURE_PASSWORD"),
 +	})
 +	t.Cleanup(func() { _ = client.Close() })
++	return client, ctx
++}
++
++func TestRaahL2TPAgainstFixture(t *testing.T) {
++	client, ctx := fixtureClient(t, nil)
 +	result, err := client.Handshake(ctx)
 +	if err != nil {
 +		t.Fatal(err)
@@ -5069,6 +5195,108 @@ index 0000000..989ad26
 +	}
 +	if _, err = socket.WriteTo([]byte{0xff}, peer.LocalAddr()); !errors.Is(err, net.ErrClosed) {
 +		t.Fatalf("socket error = %v, want net.ErrClosed", err)
++	}
++}
++
++func TestRaahL2TPRekeyAgainstFixture(t *testing.T) {
++	client, ctx := fixtureClient(t, nil)
++	if _, err := client.Handshake(ctx); err != nil {
++		t.Fatal(err)
++	}
++	tunnel, ppp, old := client.tunnel, client.ppp, client.sa
++	if err := client.Rekey(ctx); err != nil {
++		t.Fatal(err)
++	}
++	if client.tunnel != tunnel || client.ppp != ppp || client.sa.SPIIn == old.SPIIn || client.sa.SPIOut == old.SPIOut {
++		t.Fatal("rekey did not replace both ESP SPIs while preserving PPP")
++	}
++	if err := client.KeepAlive(ctx); err != nil {
++		t.Fatal(err)
++	}
++}
++
++type blockFreshIKE struct {
++	net.PacketConn
++	block   atomic.Bool
++	written chan struct{}
++}
++
++func (c *blockFreshIKE) WriteTo(packet []byte, addr net.Addr) (int, error) {
++	if c.block.Load() && addr.(*net.UDPAddr).Port == defaultIKEPort {
++		select {
++		case c.written <- struct{}{}:
++		default:
++		}
++		return len(packet), nil
++	}
++	return c.PacketConn.WriteTo(packet, addr)
++}
++
++func TestRaahL2TPAutomaticRenewalAfterCanceledExchange(t *testing.T) {
++	blocker := &blockFreshIKE{written: make(chan struct{}, 1)}
++	client, ctx := fixtureClient(t, func(socket net.PacketConn) net.PacketConn {
++		blocker.PacketConn = socket
++		return blocker
++	})
++	if _, err := client.Handshake(ctx); err != nil {
++		t.Fatal(err)
++	}
++	client.mu.Lock()
++	old := client.sa
++	client.mu.Unlock()
++
++	blocker.block.Store(true)
++	attempt, cancel := context.WithCancel(ctx)
++	defer cancel()
++	done := make(chan error, 1)
++	go func() { done <- client.Rekey(attempt) }()
++	select {
++	case <-blocker.written:
++	case <-ctx.Done():
++		t.Fatal(ctx.Err())
++	}
++	cancel()
++	if err := <-done; !errors.Is(err, context.Canceled) {
++		t.Fatalf("rekey error = %v, want context.Canceled", err)
++	}
++	client.mu.Lock()
++	unchanged := client.sa == old && client.pending == nil
++	client.mu.Unlock()
++	if !unchanged {
++		t.Fatal("canceled rekey replaced the active ESP SA")
++	}
++	if err := client.KeepAlive(ctx); err != nil {
++		t.Fatal(err)
++	}
++
++	blocker.block.Store(false)
++	client.mu.Lock()
++	client.renewAt = time.Now().Add(20 * time.Millisecond)
++	client.mu.Unlock()
++	maintenance, cancelMaintenance := context.WithCancel(ctx)
++	defer cancelMaintenance()
++	go func() { done <- client.Maintain(maintenance) }()
++	ticker := time.NewTicker(10 * time.Millisecond)
++	defer ticker.Stop()
++	for {
++		client.mu.Lock()
++		renewed := client.sa != old && client.pending == nil
++		client.mu.Unlock()
++		if renewed {
++			break
++		}
++		select {
++		case <-ticker.C:
++		case <-ctx.Done():
++			t.Fatal(ctx.Err())
++		}
++	}
++	if err := client.KeepAlive(ctx); err != nil {
++		t.Fatal(err)
++	}
++	cancelMaintenance()
++	if err := <-done; !errors.Is(err, context.Canceled) {
++		t.Fatalf("maintenance error = %v, want context.Canceled", err)
 +	}
 +}
 diff --git a/protocol/l2tp/internal/l2tp/ipsec.go b/protocol/l2tp/internal/l2tp/ipsec.go
@@ -5437,6 +5665,192 @@ index 0000000..0de7a49
 +		return binary.BigEndian.Uint16(v), true
 +	}
 +	return 0, false
++}
+diff --git a/protocol/l2tp/internal/l2tp/rekey.go b/protocol/l2tp/internal/l2tp/rekey.go
+new file mode 100644
+index 0000000..29ef176
+--- /dev/null
++++ b/protocol/l2tp/internal/l2tp/rekey.go
+@@ -0,0 +1,180 @@
++package l2tp
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"time"
++
++	"github.com/sagernet/sing-box/protocol/l2tp/internal/ikev1"
++)
++
++// IKE retransmits up to five times at two-second intervals. Leave time for
++// those flights, then try another exchange while the active ESP SA is valid.
++const (
++	rekeyTimeout    = 15 * time.Second
++	rekeyRetryDelay = 15 * time.Second
++)
++
++var errSAExpired = errors.New("l2tp: IPsec SA lifetime expired")
++
++type exchange struct {
++	client *Client
++	ike    *ikev1.Session
++	ctx    context.Context
++	result chan error
++}
++
++func (x *exchange) Established(result ikev1.Result) { x.client.install(x, result) }
++
++func (x *exchange) Failed(err error) { x.result <- fmt.Errorf("l2tp: IKE: %w", err) }
++
++func (c *Client) negotiate(ctx context.Context, renewal bool) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	x := &exchange{client: c, ctx: ctx, result: make(chan error, 1)}
++	var localPort uint16
++	if local, ok := c.conn.LocalAddr().(*net.UDPAddr); ok {
++		localPort = uint16(local.Port)
++	}
++	x.ike = ikev1.NewSession(ikev1.Config{
++		Role:      ikev1.Initiator,
++		PSK:       c.cfg.PSK,
++		LocalIP:   c.cfg.LocalIP,
++		PeerIP:    c.cfg.ServerIP,
++		LocalPort: localPort,
++		PeerPort:  uint16(c.ikeAddr.Port),
++		Send:      c.sendIKE,
++		Handler:   x,
++		Logger:    c.logger,
++	})
++	c.mu.Lock()
++	if c.closed || c.pending != nil || renewal && c.sa == nil {
++		c.mu.Unlock()
++		return errors.New("l2tp: cannot start another IKE exchange")
++	}
++	c.pending = x
++	c.mu.Unlock()
++	defer func() {
++		c.mu.Lock()
++		installed := c.ike == x.ike
++		c.pending = nil
++		c.mu.Unlock()
++		if !installed {
++			x.ike.Stop()
++		}
++	}()
++	x.ike.Start()
++	select {
++	case err := <-x.result:
++		return err
++	case <-c.done:
++		return c.err()
++	case <-ctx.Done():
++		c.mu.Lock()
++		installed := c.ike == x.ike
++		c.mu.Unlock()
++		if installed {
++			return nil
++		}
++		return ctx.Err()
++	}
++}
++
++// Rekey establishes new IKE and ESP SAs using the same UDP socket as the
++// current ones. ESP switches keys without restarting the L2TP or PPP session.
++func (c *Client) Rekey(ctx context.Context) error {
++	return c.negotiate(ctx, true)
++}
++
++func (c *Client) install(x *exchange, r ikev1.Result) {
++	c.mu.Lock()
++	if c.closed || c.pending != x || x.ctx.Err() != nil {
++		c.mu.Unlock()
++		return
++	}
++	now := time.Now()
++	if !now.Before(r.Expires) {
++		c.mu.Unlock()
++		x.result <- errSAExpired
++		return
++	}
++	retired := c.previousIKE
++	c.previousIKE, c.previousSA = c.ike, c.sa
++	c.previousUntil = minTime(c.expires, now.Add(30*time.Second))
++	c.ike, c.sa, c.expires = x.ike, newESPSA(r), r.Expires
++	c.renewAt = r.Expires.Add(-min(5*time.Minute, r.Expires.Sub(now)/5))
++	var tunnel *Tunnel
++	if c.tunnel == nil {
++		tunnel = NewTunnel(RoleLAC, c.espSend, c)
++		c.tunnel = tunnel
++	}
++	c.mu.Unlock()
++	if retired != nil {
++		retired.Stop()
++	}
++	if tunnel != nil {
++		c.logger.Printf("l2tp: IPsec SA established, starting L2TP tunnel")
++		tunnel.Start()
++	}
++	x.result <- nil
++}
++
++// Maintain renews both negotiated SAs before their earlier time limit. Failed
++// negotiations leave the current SA in place and retry until its hard expiry.
++func (c *Client) Maintain(ctx context.Context) error {
++	var retryAt time.Time
++	for {
++		c.mu.Lock()
++		renewAt, expires := c.renewAt, c.expires
++		c.mu.Unlock()
++		now := time.Now()
++		if !now.Before(expires) {
++			return errSAExpired
++		}
++		if renewAt.Before(retryAt) {
++			renewAt = retryAt
++		}
++		timer := time.NewTimer(time.Until(minTime(renewAt, expires)))
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++			return ctx.Err()
++		case <-c.done:
++			timer.Stop()
++			return nil
++		case <-timer.C:
++		}
++
++		c.mu.Lock()
++		expires, renewAt = c.expires, c.renewAt
++		c.mu.Unlock()
++		now = time.Now()
++		if !now.Before(expires) {
++			return errSAExpired
++		}
++		if now.Before(renewAt) {
++			continue
++		}
++
++		attempt, cancel := context.WithDeadline(ctx, minTime(expires, now.Add(rekeyTimeout)))
++		err := c.Rekey(attempt)
++		cancel()
++		if err == nil {
++			retryAt = time.Time{}
++			continue
++		}
++		// Short lifetimes still get opportunities to retry before expiry.
++		now = time.Now()
++		retryAt = now.Add(min(rekeyRetryDelay, max(time.Second, expires.Sub(now)/4)))
++	}
++}
++
++func minTime(a, b time.Time) time.Time {
++	if a.Before(b) {
++		return a
++	}
++	return b
 +}
 diff --git a/protocol/l2tp/internal/l2tp/tunnel.go b/protocol/l2tp/internal/l2tp/tunnel.go
 new file mode 100644
@@ -8023,10 +8437,10 @@ index 0000000..b720450
 +}
 diff --git a/protocol/l2tp/outbound.go b/protocol/l2tp/outbound.go
 new file mode 100644
-index 0000000..591a69a
+index 0000000..d040f6d
 --- /dev/null
 +++ b/protocol/l2tp/outbound.go
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,262 @@
 +//go:build with_gvisor
 +
 +package l2tp
@@ -8118,13 +8532,18 @@ index 0000000..591a69a
 +	if stage != adapter.StartStatePostStart {
 +		return nil
 +	}
++	_, err := o.startLink(scope)
++	return err
++}
++
++func (o *Outbound) startLink(scope *adapter.Scope) (*engine.Client, error) {
 +	handshakeCtx, cancel := context.WithTimeout(scope.Context(), 30*time.Second)
 +	defer cancel()
 +	server := o.server
 +	if server.IsDomain() {
 +		addresses, err := o.dnsRouter.Lookup(handshakeCtx, server.Fqdn, o.bootstrapDNS)
 +		if err != nil {
-+			return err
++			return nil, err
 +		}
 +		for _, address := range addresses {
 +			if address.Is4() {
@@ -8133,7 +8552,7 @@ index 0000000..591a69a
 +			}
 +		}
 +		if server.IsDomain() {
-+			return errors.New("L2TP server has no IPv4 DNS answer")
++			return nil, errors.New("L2TP server has no IPv4 DNS answer")
 +		}
 +	}
 +	// This protected UDP connect sends no traffic. Its local address is the
@@ -8141,16 +8560,16 @@ index 0000000..591a69a
 +	// carries both Main Mode and NAT-T traffic across the port switch.
 +	probe, err := o.carrier.DialContext(handshakeCtx, N.NetworkUDP, server)
 +	if err != nil {
-+		return err
++		return nil, err
 +	}
 +	local, ok := probe.LocalAddr().(*net.UDPAddr)
 +	_ = probe.Close()
 +	if !ok || local.IP.To4() == nil || local.IP.IsUnspecified() {
-+		return errors.New("L2TP carrier did not select a local IPv4 address")
++		return nil, errors.New("L2TP carrier did not select a local IPv4 address")
 +	}
 +	socket, err := o.carrier.ListenPacket(handshakeCtx, server)
 +	if err != nil {
-+		return err
++		return nil, err
 +	}
 +	config := o.config
 +	config.LocalIP = local.IP.To4()
@@ -8160,19 +8579,19 @@ index 0000000..591a69a
 +	if err != nil {
 +		_ = session.Close()
 +		if handshakeCtx.Err() != nil {
-+			return handshakeCtx.Err()
++			return nil, handshakeCtx.Err()
 +		}
 +		if errors.Is(err, ikev1.ErrAuth) || errors.Is(err, ppp.ErrAuth) {
-+			return errors.New("L2TP authentication failed")
++			return nil, errors.New("L2TP authentication failed")
 +		}
-+		return errors.New("L2TP could not establish an authenticated tunnel")
++		return nil, errors.New("L2TP could not establish an authenticated tunnel")
 +	}
 +	address, _ := netip.AddrFromSlice(result.AssignedIP.To4())
 +	// Account for the IPv4/UDP, ESP, L2TP, and PPP headers on Ethernet links.
 +	device, err := raahnetstack.New(1350, []netip.Prefix{netip.PrefixFrom(address, 32)})
 +	if err != nil {
 +		_ = session.Close()
-+		return err
++		return nil, err
 +	}
 +	ctx, done := context.WithCancel(scope.Context())
 +	var stopOnce sync.Once
@@ -8231,7 +8650,13 @@ index 0000000..591a69a
 +			}
 +		}
 +	}()
-+	return nil
++	go func() {
++		if err := session.Maintain(ctx); err != nil && ctx.Err() == nil {
++			o.logger.Warn("L2TP IPsec SAs expired before renewal")
++		}
++		_ = stop()
++	}()
++	return session, nil
 +}
 +
 +func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -8277,4 +8702,122 @@ index 0000000..591a69a
 +		return nil, errors.New("L2TP destination has no IPv4 DNS answer")
 +	}
 +	return addresses, nil
++}
+diff --git a/protocol/l2tp/outbound_test.go b/protocol/l2tp/outbound_test.go
+new file mode 100644
+index 0000000..cfc33d9
+--- /dev/null
++++ b/protocol/l2tp/outbound_test.go
+@@ -0,0 +1,112 @@
++//go:build with_gvisor
++
++package l2tp
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// The echo target must be reachable from the fixture's VPN network.
++func TestRaahL2TPRekeyPreservesTCPAndUDP(t *testing.T) {
++	server := os.Getenv("RAAH_L2TP_FIXTURE_IPV4")
++	target, err := netip.ParseAddr(os.Getenv("RAAH_L2TP_FIXTURE_TARGET_IPV4"))
++	if server == "" || err != nil || !target.Is4() {
++		t.Skip("set the L2TP fixture and its reachable IPv4 echo target")
++	}
++	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
++	defer cancel()
++	logger := log.NewNOPFactory().Logger()
++	outbound, err := NewOutbound(ctx, nil, logger, "fixture", option.L2TPOutboundOptions{
++		ServerOptions: option.ServerOptions{Server: server},
++		PSK:           os.Getenv("RAAH_L2TP_FIXTURE_PSK"), Username: os.Getenv("RAAH_L2TP_FIXTURE_USERNAME"),
++		Password: os.Getenv("RAAH_L2TP_FIXTURE_PASSWORD"),
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	o := outbound.(*Outbound)
++	scope := adapter.NewScope(ctx, logger)
++	defer scope.Close()
++	session, err := o.startLink(scope)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: target.AsSlice()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tcp.Close()
++	go func() {
++		conn, err := tcp.Accept()
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		_, _ = io.Copy(conn, conn)
++	}()
++	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: target.AsSlice()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer udp.Close()
++	go func() {
++		buffer := make([]byte, 1024)
++		for {
++			n, peer, err := udp.ReadFromUDP(buffer)
++			if err != nil {
++				return
++			}
++			_, _ = udp.WriteToUDP(buffer[:n], peer)
++		}
++	}()
++
++	tcpClient, err := o.DialContext(ctx, N.NetworkTCP, M.SocksaddrFromNet(tcp.Addr()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tcpClient.Close()
++	udpClient, err := o.ListenPacket(ctx, M.SocksaddrFromNet(udp.LocalAddr()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer udpClient.Close()
++	checkPayloads := func(payload []byte) {
++		t.Helper()
++		buffer := make([]byte, len(payload))
++		_ = tcpClient.SetDeadline(time.Now().Add(3 * time.Second))
++		if _, err := tcpClient.Write(payload); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := io.ReadFull(tcpClient, buffer); err != nil || !bytes.Equal(buffer, payload) {
++			t.Fatalf("TCP echo = %q, %v, want %q", buffer, err, payload)
++		}
++		_ = udpClient.SetDeadline(time.Now().Add(3 * time.Second))
++		if _, err := udpClient.WriteTo(payload, udp.LocalAddr()); err != nil {
++			t.Fatal(err)
++		}
++		n, _, err := udpClient.ReadFrom(buffer)
++		if err != nil || !bytes.Equal(buffer[:n], payload) {
++			t.Fatalf("UDP echo = %q, %v, want %q", buffer[:n], err, payload)
++		}
++	}
++	checkPayloads([]byte("before rekey"))
++	for _, payload := range [][]byte{[]byte("after first rekey"), []byte("after second rekey")} {
++		if err := session.Rekey(ctx); err != nil {
++			t.Fatal(err)
++		}
++		checkPayloads(payload)
++	}
 +}

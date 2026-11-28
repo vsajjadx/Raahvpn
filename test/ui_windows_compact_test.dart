@@ -43,12 +43,27 @@ void main() {
       expect(find.text('Public IP  192.0.2.42'), findsOneWidget);
       expect(find.text('VPN IP  2001:db8::77'), findsNothing);
       expect(find.byTooltip('Import QR code').hitTestable(), findsOneWidget);
-      expect(
-        find.byTooltip('Add profile or subscription').hitTestable(),
-        findsOneWidget,
-      );
+      final add = find.byTooltip('Add profile or subscription');
+      expect(add.hitTestable(), findsOneWidget);
+      await tester.tap(add);
+      await tester.pumpAndSettle();
+      expect(find.text('Add profile').hitTestable(), findsOneWidget);
+      await tester.tap(find.text('Add subscription').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('Subscription HTTPS URL'), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel').hitTestable());
+      await tester.pumpAndSettle();
       final fastest = find.widgetWithText(OutlinedButton, 'Fastest server');
       expect(fastest.hitTestable(), findsOneWidget);
+      final switchFastest = find.widgetWithText(
+        OutlinedButton,
+        'Switch fastest',
+      );
+      expect(switchFastest.hitTestable(), findsOneWidget);
+      expect(
+        tester.getTopLeft(switchFastest).dy,
+        tester.getTopLeft(fastest).dy,
+      );
       expect(
         tester.getTopLeft(fastest).dy,
         greaterThan(tester.getBottomLeft(find.byTooltip('Connect')).dy),
@@ -103,6 +118,17 @@ void main() {
       await tester.tap(find.text('Seoul').last.hitTestable());
       await tester.pumpAndSettle();
       expect(controller.connectionProfile?.name, 'Seoul');
+      expect(controller.status.isConnected, isTrue);
+      await tester.tap(switchFastest.hitTestable());
+      await tester.pumpAndSettle();
+      expect(controller.switchFastestEnabled, isTrue);
+      expect(
+        find.byTooltip('Turn off automatic server switching'),
+        findsOneWidget,
+      );
+      await tester.tap(switchFastest.hitTestable());
+      await tester.pumpAndSettle();
+      expect(controller.switchFastestEnabled, isFalse);
       expect(controller.status.isConnected, isTrue);
       await tester.tap(find.byTooltip('Disconnect').hitTestable());
       await tester.pumpAndSettle();

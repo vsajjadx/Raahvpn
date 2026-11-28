@@ -13,12 +13,18 @@ import 'package:raah/core/subscriptions.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _Runtime implements VpnRuntime {
+  _Runtime({this.supportsPptp = false});
+
+  final bool supportsPptp;
   final events = StreamController<VpnStatus>.broadcast();
   @override
   Stream<VpnStatus> get statuses => events.stream;
   @override
-  Future<EngineCapabilities> capabilities() async =>
-      const EngineCapabilities(available: true, version: 'test');
+  Future<EngineCapabilities> capabilities() async => EngineCapabilities(
+    available: true,
+    version: 'test',
+    supportsPptp: supportsPptp,
+  );
   @override
   Future<VpnStatus> status() async => const VpnStatus(state: 'disconnected');
   @override
@@ -174,6 +180,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('L2TP / IPsec'), findsOneWidget);
     expect(find.text('Link + JSON'), findsOneWidget);
+  });
+
+  testWidgets('PPTP availability follows the installed runtime', (tester) async {
+    for (final supported in [false, true]) {
+      final vpn = VpnController(runtime: _Runtime(supportsPptp: supported));
+      addTearDown(vpn.dispose);
+      await vpn.initialize();
+      await tester.pumpWidget(_page(ProtocolsPage(vpn: vpn)));
+      await tester.enterText(find.byType(TextField), 'pptp');
+      await tester.pumpAndSettle();
+      final row = find.widgetWithText(Row, 'PPTP');
+      expect(
+        find.descendant(
+          of: row,
+          matching: find.text(supported ? 'Link + JSON' : 'Unavailable'),
+        ),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox());
+    }
   });
 
   testWidgets(

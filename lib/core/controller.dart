@@ -27,7 +27,8 @@ class VpnController extends ChangeNotifier {
     Future<String?> Function()? countryProbe,
     Future<ConnectionIdentity?> Function()? connectionIdentityProbe,
     Future<String?> Function()? publicIpProbe,
-    this._failoverConfirmationDelay = const Duration(seconds: 8),
+    this._failoverConfirmationDelay = const Duration(seconds: 1),
+    this._liveProbeInterval = const Duration(seconds: 4),
   }) : _runtime = runtime ?? createVpnRuntime(),
        _subscriptionFetcher = subscriptionFetcher ?? fetchSubscription,
        _latencyProbe = latencyProbe ?? probeLatency,
@@ -35,7 +36,8 @@ class VpnController extends ChangeNotifier {
            connectionIdentityProbe ??
            (countryProbe == null
                ? probeConnectionIdentity
-               : () async => (countryCode: await countryProbe(), ipAddress: null)),
+               : () async =>
+                     (countryCode: await countryProbe(), ipAddress: null)),
        _publicIpProbe = publicIpProbe ?? probePublicIp,
        _secureStorage =
            secureStorage ??
@@ -49,10 +51,12 @@ class VpnController extends ChangeNotifier {
   Future<String?> readPublicIp() => _publicIpProbe();
   final Duration _failoverConfirmationDelay;
   Timer? _failoverConfirmation;
-  bool _liveConnectionVerified = false;
   bool _failoverAttempted = false;
   bool _automaticSearch = false;
-  DateTime? _lastFailoverSwitch;
+  final Duration _liveProbeInterval;
+  bool _switchFastest = false;
+  int _switchModeEpoch = 0;
+  bool get switchFastestEnabled => _switchFastest;
   String? _failoverMessage;
   bool get failoverInProgress => _automaticSearch;
   String? get failoverMessage => _failoverMessage;
@@ -88,7 +92,10 @@ class VpnController extends ChangeNotifier {
 
   Future<LatencyResult> _measure(Map<String, dynamic> args) async {
     try {
-      return await _latencyProbe(args).timeout(const Duration(seconds: 25));
+      final timeout = args['quick'] == true
+          ? const Duration(seconds: 5)
+          : const Duration(seconds: 25);
+      return await _latencyProbe(args).timeout(timeout);
     } catch (_) {
       return const LatencyResult(
         state: 'failed',
@@ -175,11 +182,98 @@ class VpnController extends ChangeNotifier {
     }
   }
 
-  Future<void> connectFastestServer() => _searchFastestServer();
+  Future<void> connectFastestServer() async {
+    stopSwitchFastest();
+    await _searchFastestServer();
+  }
 
-  Future<void> _searchFastestServer({VpnProfile? failedProfile}) async {
+  Future<void> switchFastestServer() async {
+    if (_disposed ||
+        !_ready ||
+        busy ||
+        testingFastestServer ||
+        _switchFastest ||
+        !_capabilities.available ||
+        _profiles.isEmpty) {
+      return;
+    }
+    _switchFastest = true;
+    final mode = ++_switchModeEpoch;
+    _failoverAttempted = false;
+    _failoverMessage = null;
+    _notify();
+    if (!_status.isConnected) {
+      await _searchFastestServer();
+      if (mode != _switchModeEpoch) return;
+      if (!_status.isConnected && !_status.isConnecting) {
+        stopSwitchFastest();
+      }
+    } else {
+      final active = _runningProfile;
+      if (active == null) return;
+      _scheduleLatency();
+      if (_rankedBackups(active).isEmpty) {
+        _failoverMessage = 'Measuring backup servers…';
+        _notify();
+        await _measureCandidates(
+          _automaticCandidates(active).toList(),
+          () =>
+              !_disposed &&
+              mode == _switchModeEpoch &&
+              _status.isConnected &&
+              identical(_runningProfile, active),
+        );
+      }
+      if (mode == _switchModeEpoch &&
+          (_failoverMessage == null ||
+              _failoverMessage == 'Measuring backup servers…')) {
+        _showSwitchReadiness(active);
+      }
+    }
+  }
+
+  void stopSwitchFastest() {
+    if (!_switchFastest) return;
+    _switchFastest = false;
+    ++_switchModeEpoch;
+    _failoverAttempted = false;
+    _failoverMessage = null;
+    _latencyTimer?.cancel();
+    _cancelFailoverConfirmation();
+    _cancelServerSearch();
+    _notify();
+  }
+
+  void _showSwitchReadiness(VpnProfile active) {
+    _failoverMessage = _rankedBackups(active).isEmpty
+        ? 'No measured backup servers are available.'
+        : null;
+    _notify();
+  }
+
+  Future<Map<VpnProfile, LatencyResult>> _measureCandidates(
+    List<VpnProfile> candidates,
+    bool Function() canMeasure,
+  ) async {
+    final results = <VpnProfile, LatencyResult>{};
+    var cursor = 0;
+    Future<void> work() async {
+      while (canMeasure() && cursor < candidates.length) {
+        final profile = candidates[cursor++];
+        final result = await _testIsolatedLatency(
+          profile,
+          shouldContinue: canMeasure,
+        );
+        if (result != null) results[profile] = result;
+      }
+    }
+
+    await Future.wait(List.generate(_candidateProbeLimit, (_) => work()));
+    return results;
+  }
+
+  Future<void> _searchFastestServer() async {
     if (_disposed || !_ready || busy || testingFastestServer) return;
-    final automatic = failedProfile != null;
     if (!_capabilities.available || _profiles.isEmpty) {
       _reportFastest(
         _profiles.isEmpty
@@ -193,15 +287,8 @@ class VpnController extends ChangeNotifier {
 
     final search = Completer<void>();
     _fastestSearch = search;
-    _automaticSearch = automatic;
-    if (automatic) {
-      _failoverMessage = 'Checking backup servers…';
-    } else {
-      _fastestServerMessage = 'Testing saved servers…';
-    }
-    final candidates = automatic
-        ? _automaticCandidates(failedProfile).toList()
-        : List<VpnProfile>.of(_profiles);
+    _fastestServerMessage = 'Testing saved servers…';
+    final candidates = List<VpnProfile>.of(_profiles);
     final generation = _generation;
     final wasConnected = _status.isConnected;
     final active = wasConnected ? _runningProfile : null;
@@ -211,16 +298,12 @@ class VpnController extends ChangeNotifier {
         generation == _generation &&
         _status.isConnected == wasConnected &&
         !_status.isBusy &&
-        (!wasConnected || identical(active, _runningProfile)) &&
-        (!automatic || _autoFailoverAllowed);
+        (!wasConnected || identical(active, _runningProfile));
     _notify();
 
     try {
       final results = <VpnProfile, LatencyResult>{};
-      if (!automatic &&
-          canMeasure() &&
-          active != null &&
-          candidates.contains(active)) {
+      if (canMeasure() && active != null && candidates.contains(active)) {
         final result = await Future.any<LatencyResult?>([
           _testConnectionLatency(),
           search.future.then((_) => null),
@@ -230,29 +313,18 @@ class VpnController extends ChangeNotifier {
         }
       }
 
-      final untested = candidates
-          .where((p) => !results.containsKey(p))
-          .toList();
-      var cursor = 0;
-      Future<void> work() async {
-        while (canMeasure() && cursor < untested.length) {
-          final profile = untested[cursor++];
-          final result = await _testIsolatedLatency(
-            profile,
-            shouldContinue: canMeasure,
-          );
-          if (result != null) results[profile] = result;
-        }
-      }
-
-      await Future.any([
-        Future.wait(List.generate(_candidateProbeLimit, (_) => work())),
-        search.future,
+      final measured = await Future.any<Map<VpnProfile, LatencyResult>?>([
+        _measureCandidates(
+          candidates.where((p) => !results.containsKey(p)).toList(),
+          canMeasure,
+        ),
+        search.future.then((_) => null),
       ]);
       if (!canMeasure() || busy) {
-        if (ownsSearch()) _reportSearchCanceled();
+        if (ownsSearch()) _reportFastest('Fastest server search canceled.');
         return;
       }
+      if (measured != null) results.addAll(measured);
 
       VpnProfile? winner;
       var bestDelay = 60001;
@@ -272,44 +344,23 @@ class VpnController extends ChangeNotifier {
       }
       if (winner == null) {
         _reportFastest(
-          automatic
-              ? 'No backup server passed the Real Delay check.'
-              : 'No saved server passed the Real Delay check.',
+          'No saved server passed the Real Delay check.',
           level: 'warning',
         );
         return;
       }
 
-      if (automatic) {
-        final live = await Future.any<LatencyResult?>([
-          _testConnectionLatency(),
-          search.future.then((_) => null),
-        ]);
-        if (!canMeasure()) {
-          if (ownsSearch()) _reportSearchCanceled();
-          return;
-        }
-        if (live?.successful == true) {
-          _reportFastest('The current server recovered.');
-          return;
-        }
-        if (live?.state != 'failed') {
-          _reportSearchCanceled();
-          return;
-        }
-        _lastFailoverSwitch = DateTime.now();
-      }
       if (!identical(active, winner)) {
         final selectionChanges =
             selectedProfile?.id != winner.id ||
             (wasConnected && active?.id != winner.id);
-        await selectProfile(winner.id);
+        await _selectProfile(winner.id);
         if (!ownsSearch()) return;
         if (_generation != generation + (selectionChanges ? 1 : 0)) {
-          _reportSearchCanceled();
+          _reportFastest('Fastest server search canceled.');
           return;
         }
-        if (!wasConnected) await connect();
+        if (!wasConnected) await _connect();
       }
       if (ownsSearch()) {
         final winnerActive =
@@ -317,18 +368,10 @@ class VpnController extends ChangeNotifier {
         final winnerStarting =
             _status.isConnecting && selectedProfile?.id == winner.id;
         if (winnerActive || winnerStarting) {
-          _reportFastest(switch ((automatic, winnerActive)) {
-            (true, true) =>
-              'Switched to ${winner.name} after the active server stopped responding.',
-            (true, false) =>
-              'Switching to ${winner.name} after the active server stopped responding…',
-            _ => '${winner.name} was fastest at $bestDelay ms.',
-          });
+          _reportFastest('${winner.name} was fastest at $bestDelay ms.');
         } else {
           _reportFastest(
-            automatic
-                ? 'Could not connect to the fastest backup server.'
-                : 'Could not connect to the fastest server.',
+            'Could not connect to the fastest server.',
             level: 'warning',
           );
         }
@@ -336,19 +379,19 @@ class VpnController extends ChangeNotifier {
     } catch (_) {
       if (ownsSearch()) {
         _reportFastest(
-          automatic
-              ? 'Could not connect to the fastest backup server.'
-              : 'Could not connect to the fastest server.',
+          'Could not connect to the fastest server.',
           level: 'warning',
         );
       }
     } finally {
       if (ownsSearch()) {
         _fastestSearch = null;
-        _automaticSearch = false;
         search.complete();
         if (_status.isConnected && _connectionLatency == null) {
           unawaited(refreshConnectionLatency());
+        }
+        if (_switchFastest && _status.isConnected && _runningProfile != null) {
+          _showSwitchReadiness(_runningProfile!);
         }
         _notify();
       }
@@ -374,49 +417,49 @@ class VpnController extends ChangeNotifier {
     });
   }
 
-  void _reportFastest(String message, {String level = 'info'}) {
-    if (_automaticSearch) {
-      _failoverMessage = message;
-    } else {
-      _fastestServerMessage = message;
+  List<VpnProfile> _rankedBackups(VpnProfile failed) {
+    final delays = <VpnProfile, int>{};
+    for (final candidate in _automaticCandidates(failed)) {
+      final result = profileLatency(candidate.id);
+      if (result?.successful == true) {
+        delays[candidate] = result!.milliseconds!;
+      }
     }
-    _log(message, level: level);
+    return delays.keys.toList()
+      ..sort((a, b) => delays[a]!.compareTo(delays[b]!));
   }
 
-  void _reportSearchCanceled() => _reportFastest(
-    _automaticSearch
-        ? 'Automatic failover canceled.'
-        : 'Fastest server search canceled.',
-  );
+  void _reportFastest(String message, {String level = 'info'}) {
+    _fastestServerMessage = message;
+    _log(message, level: level);
+  }
 
   void _cancelServerSearch() {
     final search = _fastestSearch;
     if (search == null) return;
-    _reportSearchCanceled();
+    _reportFastest('Fastest server search canceled.');
     _fastestSearch = null;
-    _automaticSearch = false;
     search.complete();
   }
 
-  bool get _monitorConnection =>
-      _probeForeground ||
-      (_settings.autoFailover &&
-          (_allowBackgroundFailover ||
-              desktopHost ||
-              defaultTargetPlatform == TargetPlatform.windows));
+  bool get _monitorSwitchMode =>
+      _switchFastest &&
+      (_probeForeground ||
+          _allowBackgroundFailover ||
+          desktopHost ||
+          defaultTargetPlatform == TargetPlatform.windows);
 
   bool get _autoFailoverAllowed =>
       _ready &&
       !_disposed &&
-      _monitorConnection &&
-      _settings.autoFailover &&
+      _monitorSwitchMode &&
       _capabilities.available &&
-      _wantConnection &&
-      _status.isConnected &&
       _protection['latched'] != true;
 
   Future<void> refreshConnectionLatency() async {
-    if (!_monitorConnection || testingFastestServer) return;
+    if ((!_probeForeground && !_monitorSwitchMode) || testingFastestServer) {
+      return;
+    }
     final epoch = _latencyEpoch;
     final result = await _testConnectionLatency();
     final profile = _runningProfile;
@@ -427,34 +470,29 @@ class VpnController extends ChangeNotifier {
       return;
     }
     final generation = _generation;
-    late final Timer confirmation;
-    confirmation = Timer(_failoverConfirmationDelay, () {
-      unawaited(_confirmFailure(profile, epoch, generation, confirmation));
+    _failoverConfirmation = Timer(_failoverConfirmationDelay, () {
+      unawaited(_confirmFailure(profile, epoch, generation));
     });
-    _failoverConfirmation = confirmation;
   }
 
-  bool _canConfirmFailure(VpnProfile profile, int epoch, int generation) {
-    final lastSwitch = _lastFailoverSwitch;
-    return _autoFailoverAllowed &&
-        _liveConnectionVerified &&
-        !_failoverAttempted &&
-        !busy &&
-        !testingFastestServer &&
-        identical(profile, _runningProfile) &&
-        epoch == _latencyEpoch &&
-        generation == _generation &&
-        (lastSwitch == null ||
-            DateTime.now().difference(lastSwitch) >=
-                const Duration(minutes: 2));
-  }
+  bool _canConfirmFailure(VpnProfile profile, int epoch, int generation) =>
+      _autoFailoverAllowed &&
+      _wantConnection &&
+      _status.isConnected &&
+      !_failoverAttempted &&
+      !_automaticSearch &&
+      !busy &&
+      !testingFastestServer &&
+      identical(profile, _runningProfile) &&
+      epoch == _latencyEpoch &&
+      generation == _generation;
 
   Future<void> _confirmFailure(
     VpnProfile profile,
     int epoch,
     int generation,
-    Timer confirmation,
   ) async {
+    final confirmation = _failoverConfirmation;
     try {
       if (!_canConfirmFailure(profile, epoch, generation)) return;
       final result = await _testConnectionLatency();
@@ -462,14 +500,87 @@ class VpnController extends ChangeNotifier {
           !_canConfirmFailure(profile, epoch, generation)) {
         return;
       }
-      await refreshProtection();
-      if (!_canConfirmFailure(profile, epoch, generation)) return;
-      _failoverAttempted = true;
-      await _searchFastestServer(failedProfile: profile);
+      await _switchToBackup(profile);
     } finally {
       if (identical(_failoverConfirmation, confirmation)) {
         _failoverConfirmation = null;
       }
+    }
+  }
+
+  Future<void> _switchToBackup(VpnProfile failed) async {
+    if (!_autoFailoverAllowed || _automaticSearch || _failoverAttempted) return;
+    final mode = _switchModeEpoch;
+    var generation = _generation;
+    bool canSwitch() =>
+        _autoFailoverAllowed &&
+        mode == _switchModeEpoch &&
+        generation == _generation;
+    _failoverAttempted = true;
+    _automaticSearch = true;
+    _failoverMessage = 'Switching to a backup server…';
+    _notify();
+    try {
+      await refreshProtection();
+      if (!canSwitch()) return;
+      final candidates = _rankedBackups(failed);
+      if (candidates.isEmpty) {
+        _failoverMessage = 'No measured backup servers are available.';
+        return;
+      }
+      _discardMeasuredDelay(failed);
+      for (final candidate in candidates) {
+        if (!canSwitch() || busy) return;
+        if (!_profiles.any((profile) => identical(profile, candidate))) {
+          continue;
+        }
+        try {
+          final wasConnected = _status.isConnected;
+          final selectionChanges =
+              _selectedId != candidate.id ||
+              (wasConnected && _runningProfile?.id != candidate.id);
+          final expectedGeneration = generation + (selectionChanges ? 1 : 0);
+          await _selectProfile(candidate.id);
+          if (_generation != expectedGeneration) return;
+          generation = expectedGeneration;
+          if (!canSwitch()) return;
+          if (!wasConnected) {
+            await _connect();
+            if (_generation != generation + 1) return;
+            ++generation;
+          }
+          if (!canSwitch()) return;
+          if ((_status.isConnected || _status.isConnecting) &&
+              connectionProfile?.id == candidate.id) {
+            _failoverAttempted = false;
+            _failoverMessage = _status.isConnected
+                ? 'Switched to ${candidate.name}.'
+                : 'Switching to ${candidate.name}…';
+            _log(_failoverMessage!);
+            return;
+          }
+        } catch (_) {
+          if (!canSwitch()) return;
+        }
+        _discardMeasuredDelay(candidate);
+      }
+      _failoverMessage = 'Could not connect to a measured backup server.';
+      _log(_failoverMessage!, level: 'warning');
+    } finally {
+      _automaticSearch = false;
+      if (mode == _switchModeEpoch && _protection['latched'] == true) {
+        _failoverMessage = 'Network protection is blocking a server switch.';
+      }
+      _notify();
+    }
+  }
+
+  void _discardMeasuredDelay(VpnProfile profile) {
+    if (profileLatency(profile.id)?.successful == true) {
+      _profileLatency[profile.id] = (
+        profile,
+        const LatencyResult(state: 'failed'),
+      );
     }
   }
 
@@ -492,7 +603,10 @@ class VpnController extends ChangeNotifier {
     _pendingConnectionLatency = (epoch, completion.future);
     _connectionLatency = const LatencyResult(state: 'testing');
     _notify();
-    final result = await _measure({'connected': true});
+    final result = await _measure({
+      'connected': true,
+      if (_switchFastest) 'quick': true,
+    });
     if (_pendingConnectionLatency?.$2 == completion.future) {
       _pendingConnectionLatency = null;
     }
@@ -502,7 +616,6 @@ class VpnController extends ChangeNotifier {
     }
     _connectionLatency = result;
     if (result.successful) {
-      _liveConnectionVerified = true;
       _failoverAttempted = false;
       _cancelFailoverConfirmation();
     } else if (result.state == 'unavailable') {
@@ -525,7 +638,9 @@ class VpnController extends ChangeNotifier {
     _countryAttemptEpoch = epoch;
     final ConnectionIdentity? identity;
     try {
-      identity = await _connectionIdentityProbe().timeout(const Duration(seconds: 9));
+      identity = await _connectionIdentityProbe().timeout(
+        const Duration(seconds: 9),
+      );
     } catch (_) {
       return;
     }
@@ -544,39 +659,30 @@ class VpnController extends ChangeNotifier {
   }
 
   void setProbeForeground(bool active, {bool allowBackgroundFailover = false}) {
-    final wasMonitoring = _monitorConnection;
+    final wasMonitoring = _monitorSwitchMode;
     _probeForeground = active;
     _allowBackgroundFailover = allowBackgroundFailover;
-    if (!_monitorConnection) {
-      _pauseConnectionMonitoring();
-    } else if (_status.isConnected && (active || !wasMonitoring)) {
+    if (!_monitorSwitchMode) {
+      _latencyTimer?.cancel();
+      _cancelFailoverConfirmation();
+    } else if (!wasMonitoring && _status.isConnected) {
       _scheduleLatency();
     }
-  }
-
-  void _pauseConnectionMonitoring() {
-    _latencyTimer?.cancel();
-    _cancelFailoverConfirmation();
-    if (_automaticSearch) _cancelServerSearch();
-    ++_latencyEpoch;
-    _connectionLatency = null;
+    if (active && _status.isConnected && _connectionLatency == null) {
+      unawaited(refreshConnectionLatency());
+    }
   }
 
   void _scheduleLatency() {
     _latencyTimer?.cancel();
-    if (!_monitorConnection || _disposed) return;
+    if (_disposed) return;
     unawaited(refreshConnectionLatency());
     _scheduleNextLatency();
   }
 
   void _scheduleNextLatency() {
-    if (_disposed || !_monitorConnection || !_status.isConnected) return;
-    final profile = _runningProfile;
-    final quick =
-        _settings.autoFailover &&
-        profile != null &&
-        _automaticCandidates(profile).isNotEmpty;
-    _latencyTimer = Timer(Duration(seconds: quick ? 12 : 30), () {
+    if (_disposed || !_monitorSwitchMode || !_status.isConnected) return;
+    _latencyTimer = Timer(_liveProbeInterval, () {
       unawaited(refreshConnectionLatency());
       _scheduleNextLatency();
     });
@@ -840,6 +946,12 @@ class VpnController extends ChangeNotifier {
 
   Future<void> selectProfile(String id) async {
     _assertEditable(allowConnected: true);
+    stopSwitchFastest();
+    await _selectProfile(id);
+  }
+
+  Future<void> _selectProfile(String id) async {
+    _assertEditable(allowConnected: true);
     final profile = _profiles.where((p) => p.id == id).firstOrNull;
     if (profile == null) throw const FormatException('Profile not found.');
     if (_selectedId == id &&
@@ -909,42 +1021,13 @@ class VpnController extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> setAutoFailover(bool enabled) async {
-    if (!_ready || !_storageReady) {
-      throw const FormatException('Storage is not ready.');
-    }
-    if (_disposed || _settings.autoFailover == enabled) return;
-    final previous = _settings;
-    final updated = previous.copyWith(autoFailover: enabled);
-    _settings = updated;
-    if (!enabled) {
-      if (_monitorConnection) {
-        _cancelFailoverConfirmation();
-        if (_automaticSearch) _cancelServerSearch();
-        _latencyTimer?.cancel();
-        _scheduleNextLatency();
-      } else {
-        _pauseConnectionMonitoring();
-      }
-    }
-    _notify();
-    try {
-      await _saveSetting('raah.settings.v1', jsonEncode(updated.toJson()));
-    } catch (_) {
-      if (identical(_settings, updated)) {
-        _settings = previous;
-        if (_status.isConnected) _scheduleLatency();
-      }
-      _notify();
-      rethrow;
-    }
-    if (enabled && _settings.autoFailover) {
-      _failoverAttempted = false;
-      if (_status.isConnected) _scheduleLatency();
-    }
+  Future<void> connect() {
+    if (busy || _status.isConnected) return Future.value();
+    stopSwitchFastest();
+    return _connect();
   }
 
-  Future<void> connect() async {
+  Future<void> _connect() async {
     if (busy || _status.isConnected) return;
     if (!_capabilities.available) {
       _onStatus(
@@ -982,16 +1065,20 @@ class VpnController extends ChangeNotifier {
     }
   }
 
-  String _configuration(VpnProfile profile) => jsonEncode(
-    ConfigBuilder.build(
-      profile,
-      _settings,
-      iranRouting: _iranRouting,
-      platform: defaultTargetPlatform == TargetPlatform.android
-          ? 'android'
-          : 'windows',
-    ),
-  );
+  String _configuration(VpnProfile profile) {
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    if (profile.protocol == 'pptp' && !android && !_capabilities.supportsPptp) {
+      throw const FormatException('The Windows PPTP adapter is unavailable.');
+    }
+    return jsonEncode(
+      ConfigBuilder.build(
+        profile,
+        _settings,
+        iranRouting: _iranRouting,
+        platform: android ? 'android' : 'windows',
+      ),
+    );
+  }
 
   Future<void> _startTunnel(
     VpnProfile profile,
@@ -1019,7 +1106,9 @@ class VpnController extends ChangeNotifier {
       final next = await start(
         config: config,
         appsMode: _settings.routingMode.name,
-        packages: _settings.apps.map((a) => a.id).toList(),
+        packages: profile.protocol == 'pptp'
+            ? const []
+            : _settings.apps.map((a) => a.id).toList(),
       );
       if (generation != _generation || _disposed) return;
       if (previous != null && next.state == 'error') {
@@ -1088,6 +1177,7 @@ class VpnController extends ChangeNotifier {
   }
 
   Future<void> _disconnect() async {
+    stopSwitchFastest();
     _cancelServerSearch();
     _cancelFailoverConfirmation();
     final generation = ++_generation;
@@ -1290,7 +1380,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.29',
+    'appVersion': '0.3.30',
     'platform': preview
         ? 'browser'
         : desktopHost
@@ -1317,7 +1407,7 @@ class VpnController extends ChangeNotifier {
       'routingMode': _settings.routingMode.name,
       'appCount': _settings.apps.length,
       'dns': _settings.dns.name,
-      'autoFailover': _settings.autoFailover,
+      'switchFastest': _switchFastest,
       'ipv6': _settings.ipv6,
       'mtu': _settings.mtu,
       'bypassLan': _settings.bypassLan,
@@ -1686,14 +1776,25 @@ class VpnController extends ChangeNotifier {
     } else if (_ready && !_wantConnection && active) {
       return;
     }
+    final failed =
+        _status.isConnected &&
+            _wantConnection &&
+            !_busy &&
+            (next.state == 'error' || next.state == 'disconnected') &&
+            _autoFailoverAllowed
+        ? _runningProfile
+        : null;
     if (!_busy &&
         _externalStartId > _closedExternalStartId &&
         (next.state == 'disconnected' || next.state == 'error')) {
       _closedExternalStartId = _externalStartId;
       _wantConnection = false;
     }
-    if (!active && _automaticSearch) _cancelServerSearch();
+    if (next.state == 'disconnecting' && !_busy) {
+      stopSwitchFastest();
+    }
     _onStatus(next);
+    if (failed != null) unawaited(_switchToBackup(failed));
   }
 
   void _onStatus(VpnStatus next) {
@@ -1717,8 +1818,6 @@ class VpnController extends ChangeNotifier {
     _status = next;
     if (!next.isConnected) {
       _cancelFailoverConfirmation();
-      _liveConnectionVerified = false;
-      _failoverAttempted = false;
       _exitCountryCode = null;
       _exitIpAddress = null;
       ++_latencyEpoch;
