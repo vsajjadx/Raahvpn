@@ -51,18 +51,24 @@ func outerWindowSize(hwnd uintptr, width, height int, dpi uint32) (int, int) {
 	}
 	if ok == 0 {
 		// A failed optional geometry call must not prevent opening the window.
-		return int(physicalPixels(width+16, dpi)), int(physicalPixels(height+39, dpi))
+		extraHeight := 39
+		if customCaptionInstalled(hwnd) {
+			extraHeight = 16 + captionHeightDIP
+		}
+		return int(physicalPixels(width+16, dpi)), int(physicalPixels(height+extraHeight, dpi))
 	}
 	captionDelta := int32(0)
 	if customCaptionInstalled(hwnd) {
-		captionDelta = physicalPixels(captionHeightDIP, dpi) - standardCaptionHeight(dpi)
+		captionDelta = physicalPixels(captionHeightDIP, dpi)
 	}
 	return int(rect.right - rect.left), int(rect.bottom - rect.top + captionDelta)
 }
 
 func configureCompactWindow(window webview2.WebView) {
 	hwnd := uintptr(window.Window())
-	installCustomCaption(window)
+	installCustomCaption(hwnd, func(width, height int) {
+		window.SetSize(width, height, webview2.HintMin)
+	})
 	dpi := windowDPI(hwnd)
 	minimumWidth, minimumHeight := outerWindowSize(hwnd, minimumClientWidth, minimumClientHeight, dpi)
 	// Keep the resize frame and remove the system maximize controls.

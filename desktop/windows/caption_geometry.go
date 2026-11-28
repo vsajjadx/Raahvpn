@@ -8,6 +8,14 @@ const (
 	hitClose         = 20
 )
 
+// The custom caption owns the title and controls. Keep unrelated window
+// style bits, including WS_THICKFRAME, for native resizing and placement.
+const nativeCaptionStyles uint32 = 0x00C00000 | 0x00080000 | 0x00020000 | 0x00010000
+
+func customCaptionStyle(style uint32) uint32 {
+	return style &^ nativeCaptionStyles
+}
+
 type captionRect struct{ left, top, right, bottom int32 }
 type captionPoint struct{ x, y int32 }
 

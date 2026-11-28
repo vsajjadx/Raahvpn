@@ -6,7 +6,6 @@ import (
 	"sync"
 	"unsafe"
 
-	webview2 "github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
 )
 
@@ -26,7 +25,7 @@ const captionSubclassID = 0x52414148 // RAAH
 
 type nativeCaption struct {
 	hwnd           uintptr
-	window         webview2.WebView
+	setMinimumSize func(int, int)
 	enabled        bool
 	hover, pressed int32
 }
@@ -42,20 +41,7 @@ func customCaptionInstalled(hwnd uintptr) bool {
 	return state != nil && state.enabled
 }
 
-func standardCaptionHeight(dpi uint32) int32 {
-	metric := user32.NewProc("GetSystemMetricsForDpi")
-	if metric.Find() == nil {
-		value, _, _ := metric.Call(4, uintptr(dpi)) // SM_CYCAPTION
-		if value > 0 {
-			return int32(value)
-		}
-	}
-	value, _, _ := user32.NewProc("GetSystemMetrics").Call(4)
-	return int32(value)
-}
-
-func installCustomCaption(window webview2.WebView) {
-	hwnd := uintptr(window.Window())
+func installCustomCaption(hwnd uintptr, setMinimumSize func(int, int)) {
 	if customCaptionState(hwnd) != nil || nativeHighContrastEnabled() {
 		return
 	}
@@ -63,10 +49,10 @@ func installCustomCaption(window webview2.WebView) {
 	defSubclass := captionControls.NewProc("DefSubclassProc")
 	removeSubclass := captionControls.NewProc("RemoveWindowSubclass")
 	setDWM := captionDWM.NewProc("DwmSetWindowAttribute")
-	if setSubclass.Find() != nil || defSubclass.Find() != nil || removeSubclass.Find() != nil || setDWM.Find() != nil || captionMemory.Find() != nil {
+	if setSubclass.Find() != nil || defSubclass.Find() != nil || removeSubclass.Find() != nil || captionMemory.Find() != nil {
 		return
 	}
-	state := &nativeCaption{hwnd: hwnd, window: window}
+	state := &nativeCaption{hwnd: hwnd, setMinimumSize: setMinimumSize}
 	captionStatesMu.Lock()
 	captionStates[hwnd] = state
 	captionStatesMu.Unlock()
@@ -77,19 +63,29 @@ func installCustomCaption(window webview2.WebView) {
 		captionStatesMu.Unlock()
 		return
 	}
-	// Per-window NC rendering is disabled so Windows cannot paint a second
-	// caption over ours. Desktop composition remains enabled. Keeping the
-	// original styles preserves system-menu, snap, resize and close commands.
-	policy := int32(1) // DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY
-	result, _, _ := setDWM.Call(hwnd, 2, uintptr(unsafe.Pointer(&policy)), unsafe.Sizeof(policy))
-	if result != 0 {
-		_, _, _ = removeSubclass.Call(hwnd, captionCallback, captionSubclassID)
+	const styleIndex = ^uintptr(15) // GWL_STYLE
+	getStyle := user32.NewProc("GetWindowLongW")
+	setStyle := user32.NewProc("SetWindowLongW")
+	style, _, _ := getStyle.Call(hwnd, styleIndex)
+	// Enable the subclass before the style update so re-entrant style messages
+	// and later WebView2 SetSize calls cannot restore the stock buttons.
+	state.enabled = true
+	setStyle.Call(hwnd, styleIndex, uintptr(customCaptionStyle(uint32(style))))
+	applied, _, _ := getStyle.Call(hwnd, styleIndex)
+	if uint32(applied)&nativeCaptionStyles != 0 {
+		state.enabled = false
+		removeSubclass.Call(hwnd, captionCallback, captionSubclassID)
 		captionStatesMu.Lock()
 		delete(captionStates, hwnd)
 		captionStatesMu.Unlock()
-		return // The ordinary native caption remains the supported fallback.
+		return
 	}
-	state.enabled = true
+	// The style removes the stock title and buttons even if DWM composition or
+	// theme state changes. Disable its optional non-client rendering as well.
+	policy := int32(1) // DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY
+	if setDWM.Find() == nil {
+		setDWM.Call(hwnd, 2, uintptr(unsafe.Pointer(&policy)), unsafe.Sizeof(policy))
+	}
 }
 
 func nativeHighContrastEnabled() bool {
@@ -124,15 +120,49 @@ func captionWindowProc(hwnd, msg, wParam, lParam, id, ref uintptr) uintptr {
 		return captionDefault(hwnd, msg, wParam, lParam)
 	}
 	switch msg {
+	case 0x007c: // WM_STYLECHANGING
+		if int32(wParam) == -16 && lParam != 0 { // GWL_STYLE
+			var styles [2]uint32 // STYLESTRUCT: styleOld, styleNew
+			captionMemory.Call(uintptr(unsafe.Pointer(&styles)), lParam, unsafe.Sizeof(styles))
+			styles[1] = customCaptionStyle(styles[1])
+			captionMemory.Call(lParam, uintptr(unsafe.Pointer(&styles)), unsafe.Sizeof(styles))
+		}
 	case 0x0112: // WM_SYSCOMMAND
-		if wParam&0xfff0 == 0xf030 { // SC_MAXIMIZE
+		switch wParam & 0xfff0 {
+		case 0xf030: // SC_MAXIMIZE
+			return 0
+		case 0xf060: // SC_CLOSE
+			state.command(hitClose)
+			return 0
+		case 0xf020: // SC_MINIMIZE
+			state.command(hitMinimize)
+			return 0
+		case 0xf100: // SC_KEYMENU (Alt+Space)
+			if lParam == ' ' {
+				state.menu()
+				return 0
+			}
+		}
+	case 0x0104: // WM_SYSKEYDOWN
+		if lParam&(1<<29) != 0 { // Alt context bit
+			switch wParam {
+			case 0x73: // VK_F4
+				state.command(hitClose)
+				return 0
+			case 0x20: // VK_SPACE
+				state.menu()
+				return 0
+			}
+		}
+	case 0x0106: // WM_SYSCHAR
+		if wParam == ' ' && lParam&(1<<29) != 0 {
 			return 0
 		}
 	case 0x0083: // WM_NCCALCSIZE: both forms begin with their new client RECT.
 		result := captionDefault(hwnd, msg, wParam, lParam)
 		if lParam != 0 {
 			rect := readCaptionRect(lParam)
-			rect.top += physicalPixels(captionHeightDIP, windowDPI(hwnd)) - standardCaptionHeight(windowDPI(hwnd))
+			rect.top += physicalPixels(captionHeightDIP, windowDPI(hwnd))
 			if rect.top > rect.bottom {
 				rect.top = rect.bottom
 			}
@@ -153,8 +183,10 @@ func captionWindowProc(hwnd, msg, wParam, lParam, id, ref uintptr) uintptr {
 		if nativeResizeHit(native, zoomed != 0) {
 			return uintptr(native)
 		}
-		if hit := state.hit(screenMousePoint(lParam)); hit != 0 {
-			return uintptr(hit)
+		if state.hit(screenMousePoint(lParam)) != 0 {
+			// The subclass handles its button rectangles internally. Returning
+			// HTMINBUTTON or HTCLOSE would invite stock non-client painting.
+			return hitCaption
 		}
 		return uintptr(native)
 	case 0x00a0: // WM_NCMOUSEMOVE
@@ -166,13 +198,26 @@ func captionWindowProc(hwnd, msg, wParam, lParam, id, ref uintptr) uintptr {
 		}{hwnd: hwnd, flags: 0x12} // LEAVE|NONCLIENT
 		track.size = uint32(unsafe.Sizeof(track))
 		_, _, _ = user32.NewProc("TrackMouseEvent").Call(uintptr(unsafe.Pointer(&track)))
-		if captionButton(int32(wParam)) {
+		if wParam == hitCaption {
 			return 0
 		}
 	case 0x02a2: // WM_NCMOUSELEAVE
 		state.updateHover(0)
+	case 0x00a3: // WM_NCLBUTTONDBLCLK
+		if wParam == hitCaption {
+			return 0
+		}
+	case 0x00a5: // WM_NCRBUTTONUP
+		if wParam == hitCaption {
+			state.menu()
+			return 0
+		}
 	case 0x00a1: // WM_NCLBUTTONDOWN
 		hit := state.hit(screenMousePoint(lParam))
+		if hit == hitSystemMenu {
+			state.menu()
+			return 0
+		}
 		if captionButton(hit) {
 			state.pressed = hit
 			state.hover = hit
@@ -215,7 +260,7 @@ func captionWindowProc(hwnd, msg, wParam, lParam, id, ref uintptr) uintptr {
 			dpi = windowDPI(hwnd)
 		}
 		minimumWidth, minimumHeight := outerWindowSize(hwnd, minimumClientWidth, minimumClientHeight, dpi)
-		state.window.SetSize(minimumWidth, minimumHeight, webview2.HintMin)
+		state.setMinimumSize(minimumWidth, minimumHeight)
 		if lParam != 0 {
 			r := readCaptionRect(lParam)
 			_, _, _ = user32.NewProc("SetWindowPos").Call(hwnd, 0, uintptr(r.left), uintptr(r.top), uintptr(r.right-r.left), uintptr(r.bottom-r.top), 0x34)
@@ -287,11 +332,45 @@ func (s *nativeCaption) updateHover(hit int32) {
 }
 
 func (s *nativeCaption) command(hit int32) {
-	command := uintptr(0xf020) // SC_MINIMIZE
 	if hit == hitClose {
-		command = 0xf060
-	} // SC_CLOSE -> existing WM_CLOSE path
-	_, _, _ = user32.NewProc("PostMessageW").Call(s.hwnd, 0x0112, command, 0)
+		// WM_CLOSE goes through the existing close-to-tray subclass.
+		user32.NewProc("PostMessageW").Call(s.hwnd, 0x0010, 0, 0)
+	} else if hit == hitMinimize {
+		user32.NewProc("ShowWindow").Call(s.hwnd, 6) // SW_MINIMIZE
+	}
+}
+
+func (s *nativeCaption) menu() {
+	geometry, rect, ok := s.geometry()
+	if !ok {
+		return
+	}
+	menu, _, _ := user32.NewProc("CreatePopupMenu").Call()
+	if menu == 0 {
+		return
+	}
+	defer user32.NewProc("DestroyMenu").Call(menu)
+	type menuItem struct {
+		label   string
+		command uintptr
+	}
+	items := []menuItem{{"Move", 0xf010}, {"Size", 0xf000}, {"Minimize", 0xf020}, {"Close", 0xf060}}
+	trayStatesMu.Lock()
+	hasTray := trayStates[s.hwnd] != nil
+	trayStatesMu.Unlock()
+	if hasTray {
+		items = append(items, menuItem{"Exit Raah VPN", trayExitSystemCommand})
+	}
+	appendMenu := user32.NewProc("AppendMenuW")
+	for _, item := range items {
+		label, _ := windows.UTF16PtrFromString(item.label)
+		appendMenu.Call(menu, 0, item.command, uintptr(unsafe.Pointer(label)))
+	}
+	command, _, _ := user32.NewProc("TrackPopupMenu").Call(menu, 0x100|2,
+		uintptr(rect.left+geometry.caption.left), uintptr(rect.top+geometry.caption.bottom), 0, s.hwnd, 0)
+	if command != 0 {
+		user32.NewProc("PostMessageW").Call(s.hwnd, 0x0112, command, 0)
+	}
 }
 
 func captionColor(r, g, b byte) uintptr { return uintptr(r) | uintptr(g)<<8 | uintptr(b)<<16 }

@@ -89,7 +89,7 @@ func installNotificationArea(hwnd uintptr) *notificationArea {
 	// menu even when Explorer cannot register a notification-area icon.
 	systemMenu, _, _ := user32.NewProc("GetSystemMenu").Call(hwnd, 0)
 	exitLabel, _ := windows.UTF16PtrFromString("Exit Raah VPN")
-	if systemMenu != 0 {
+	if systemMenu != 0 && !customCaptionInstalled(hwnd) {
 		user32.NewProc("AppendMenuW").Call(systemMenu, 0, trayExitSystemCommand, uintptr(unsafe.Pointer(exitLabel)))
 	}
 	// This app is elevated. Permit Explorer's recovery broadcast across UIPI.

@@ -1662,7 +1662,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.35',
+    'appVersion': '0.3.36',
     'platform': preview
         ? 'browser'
         : desktopHost
