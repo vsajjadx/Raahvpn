@@ -1,0 +1,259 @@
+diff --git a/experimental/clashapi/raah_delay_error.go b/experimental/clashapi/raah_delay_error.go
+index d29b62d..cdc1e50 100644
+--- a/experimental/clashapi/raah_delay_error.go
++++ b/experimental/clashapi/raah_delay_error.go
+@@ -36,6 +36,9 @@ func safeDelayErrorCode(err error) string {
+ 	switch {
+ 	case operation == "OUTBOUND" && strings.Contains(detail, "server certificate sha-256 pin mismatch"):
+ 		reason = "PIN"
++	case strings.Contains(detail, "vless tcp http header exchange"):
++		operation = "OUTBOUND"
++		reason = "HEADER"
+ 	case operation == "OUTBOUND" && strings.Contains(detail, "vless tcp header exchange"):
+ 		reason = "HEADER"
+ 	case operation == "OUTBOUND" && strings.Contains(detail, "resolve outbound address"), errors.As(err, &dnsError):
+diff --git a/option/vless.go b/option/vless.go
+index c2f884d..91603b9 100644
+--- a/option/vless.go
++++ b/option/vless.go
+@@ -21,6 +21,7 @@ type VLESSOutboundOptions struct {
+ 	Flow    string      `json:"flow,omitempty"`
+ 	Network NetworkList `json:"network,omitempty"`
+ 	OutboundTLSOptionsContainer
++	TCPHTTPHeader  *VLESSTCPHTTPHeader       `json:"tcp_http_header,omitempty"`
+ 	TCPHeader      *VLESSTCPHeader           `json:"tcp_header,omitempty"`
+ 	Multiplex      *OutboundMultiplexOptions `json:"multiplex,omitempty"`
+ 	Transport      *V2RayTransportOptions    `json:"transport,omitempty"`
+@@ -31,3 +32,8 @@ type VLESSTCPHeader struct {
+ 	Client []byte `json:"client"`
+ 	Server []byte `json:"server"`
+ }
++
++type VLESSTCPHTTPHeader struct {
++	Host string `json:"host"`
++	Path string `json:"path"`
++}
+diff --git a/protocol/vless/outbound.go b/protocol/vless/outbound.go
+index c9e9587..056686c 100644
+--- a/protocol/vless/outbound.go
++++ b/protocol/vless/outbound.go
+@@ -42,6 +42,7 @@ type Outbound struct {
+ 	multiplexDialer *mux.Client
+ 	tlsConfig       tls.Config
+ 	tlsDialer       tls.Dialer
++	tcpHTTPRequest  []byte
+ 	transport       adapter.V2RayClientTransport
+ 	packetAddr      bool
+ 	xudp            bool
+@@ -65,6 +66,15 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
+ 		dialer:     outboundDialer,
+ 		serverAddr: options.ServerOptions.Build(),
+ 	}
++	if header := options.TCPHTTPHeader; header != nil {
++		if options.Transport != nil || options.Flow != "" {
++			return nil, E.New("VLESS TCP HTTP headers require raw TCP without Vision")
++		}
++		outbound.tcpHTTPRequest, err = tcpHTTPRequest(header.Host, header.Path)
++		if err != nil {
++			return nil, err
++		}
++	}
+ 	if options.TLS != nil {
+ 		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
+ 			Context:       ctx,
+@@ -208,6 +218,9 @@ func (h *vlessDialer) DialContext(ctx context.Context, network string, destinati
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if h.tcpHTTPRequest != nil {
++		conn = &tcpHTTPConn{Conn: conn, request: h.tcpHTTPRequest}
++	}
+ 	switch N.NetworkName(network) {
+ 	case N.NetworkTCP:
+ 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
+@@ -251,6 +264,9 @@ func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
+ 		common.Close(conn)
+ 		return nil, err
+ 	}
++	if h.tcpHTTPRequest != nil {
++		conn = &tcpHTTPConn{Conn: conn, request: h.tcpHTTPRequest}
++	}
+ 	if h.xudp {
+ 		return h.client.DialEarlyXUDPPacketConn(conn, destination)
+ 	} else if h.packetAddr {
+diff --git a/protocol/vless/tcp_http_header.go b/protocol/vless/tcp_http_header.go
+new file mode 100644
+index 0000000..4f52317
+--- /dev/null
++++ b/protocol/vless/tcp_http_header.go
+@@ -0,0 +1,97 @@
++package vless
++
++import (
++	"bufio"
++	"bytes"
++	"io"
++	"net"
++	"net/url"
++	"strings"
++	"sync"
++
++	E "github.com/sagernet/sing/common/exceptions"
++	"golang.org/x/net/http/httpguts"
++)
++
++const maxTCPHTTPHeader = 8192
++
++func tcpHTTPRequest(host, path string) ([]byte, error) {
++	if host == "" || len(host) > 512 || !httpguts.ValidHostHeader(host) ||
++		len(path) > 2048 || !strings.HasPrefix(path, "/") || strings.ContainsAny(path, " \t\r\n") {
++		return nil, E.New("invalid VLESS TCP HTTP host or path")
++	}
++	if _, err := url.ParseRequestURI(path); err != nil {
++		return nil, E.New("invalid VLESS TCP HTTP path")
++	}
++	return []byte("GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: keep-alive\r\n\r\n"), nil
++}
++
++// Xray TCP HTTP sends its request on the first write inside the TLS
++// connection. The server may wait for the VLESS request before replying.
++type tcpHTTPConn struct {
++	net.Conn
++	request []byte
++
++	writeOnce sync.Once
++	writeErr  error
++	readMu    sync.Mutex
++	reader    *bufio.Reader
++	readErr   error
++}
++
++func (c *tcpHTTPConn) Write(p []byte) (int, error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	c.writeOnce.Do(func() {
++		n, err := c.Conn.Write(c.request)
++		if err == nil && n != len(c.request) {
++			err = io.ErrShortWrite
++		}
++		if err != nil {
++			c.writeErr = E.Cause(err, "VLESS TCP HTTP header exchange")
++		}
++	})
++	if c.writeErr != nil {
++		return 0, c.writeErr
++	}
++	return c.Conn.Write(p)
++}
++
++func (c *tcpHTTPConn) Read(p []byte) (int, error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	c.readMu.Lock()
++	defer c.readMu.Unlock()
++	if c.reader == nil {
++		c.reader = bufio.NewReaderSize(c.Conn, maxTCPHTTPHeader)
++		if err := discardTCPHTTPResponse(c.reader); err != nil {
++			c.readErr = E.Cause(err, "VLESS TCP HTTP header exchange")
++		}
++	}
++	if c.readErr != nil {
++		return 0, c.readErr
++	}
++	return c.reader.Read(p)
++}
++
++func discardTCPHTTPResponse(reader *bufio.Reader) error {
++	used := 0
++	for {
++		line, err := reader.ReadSlice('\n')
++		if err != nil {
++			return err
++		}
++		if used == 0 && !bytes.HasPrefix(line, []byte("HTTP/1.")) {
++			return E.New("invalid VLESS TCP HTTP response")
++		}
++		used += len(line)
++		if used > maxTCPHTTPHeader {
++			return E.New("VLESS TCP HTTP response exceeds the header limit")
++		}
++		if bytes.Equal(line, []byte("\r\n")) {
++			return nil
++		}
++	}
++}
+diff --git a/protocol/vless/tcp_http_header_test.go b/protocol/vless/tcp_http_header_test.go
+new file mode 100644
+index 0000000..9a0ec45
+--- /dev/null
++++ b/protocol/vless/tcp_http_header_test.go
+@@ -0,0 +1,67 @@
++package vless
++
++import (
++	"bufio"
++	"io"
++	"net"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestRaahTCPHTTPHeaderPreservesPayload(t *testing.T) {
++	request, err := tcpHTTPRequest("fixture.example", "/gateway?q=1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw, server := net.Pipe()
++	defer raw.Close()
++	defer server.Close()
++	deadline := time.Now().Add(2 * time.Second)
++	raw.SetDeadline(deadline)
++	server.SetDeadline(deadline)
++	conn := &tcpHTTPConn{Conn: raw, request: request}
++	done := make(chan error, 1)
++	go func() {
++		reader := bufio.NewReader(server)
++		req, err := http.ReadRequest(reader)
++		if err == nil && (req.Host != "fixture.example" || req.RequestURI != "/gateway?q=1") {
++			err = io.ErrUnexpectedEOF
++		}
++		if err == nil {
++			var payload [4]byte
++			_, err = io.ReadFull(reader, payload[:])
++			if err == nil && string(payload[:]) != "ping" {
++				err = io.ErrUnexpectedEOF
++			}
++		}
++		if err == nil {
++			_, err = io.WriteString(server, "HTTP/1.1 200 OK\r\nServer: fixture\r\n\r")
++		}
++		if err == nil {
++			_, err = io.WriteString(server, "\npong")
++		}
++		done <- err
++	}()
++	if _, err := io.WriteString(conn, "ping"); err != nil {
++		t.Fatal(err)
++	}
++	var payload [4]byte
++	if _, err := io.ReadFull(conn, payload[:]); err != nil || string(payload[:]) != "pong" {
++		t.Fatalf("payload = %q, error = %v", payload, err)
++	}
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestRaahTCPHTTPHeaderRejectsInjectionAndOversize(t *testing.T) {
++	if _, err := tcpHTTPRequest("fixture.example\r\nBad: true", "/"); err == nil {
++		t.Fatal("accepted injected Host header")
++	}
++	payload := "HTTP/1.1 200 OK\r\n" + strings.Repeat("X: abc\r\n", 1500) + "\r\n"
++	if err := discardTCPHTTPResponse(bufio.NewReader(strings.NewReader(payload))); err == nil {
++		t.Fatal("accepted an oversized server header")
++	}
++}

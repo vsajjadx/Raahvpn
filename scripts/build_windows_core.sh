@@ -48,7 +48,7 @@ bash "$project_dir/scripts/stage_bundled_protocols.sh" "$core_dir" "$output_dir/
 mkdir -p "$core_dir/protocol/tor/internal/wfp"
 cp "$project_dir"/native/windows-runtime/internal/wfp/*.go "$core_dir/protocol/tor/internal/wfp/"
 cd "$core_dir"
-go test -tags with_clash_api -ldflags=-checklinkname=0 ./experimental/clashapi ./protocol/tor -run 'TestRaah' -count=1
+go test -tags with_clash_api -ldflags=-checklinkname=0 ./experimental/clashapi ./protocol/tor ./protocol/vless -run 'TestRaah' -count=1
 core_tags="$(cat release/DEFAULT_BUILD_TAGS_WINDOWS)"
 core_ldflags="-X github.com/sagernet/sing-box/constant.Version=1.14.4 $(cat release/LDFLAGS) -s -w -buildid="
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -trimpath \
@@ -73,7 +73,7 @@ manifest = {
     'tor_wfp_source_sha256': {file.name: sha(file) for file in sorted(pathlib.Path(sys.argv[8]).glob('*.go'))},
     'bundled_protocol_patches': {
         name: sha(pathlib.Path(sys.argv[9]) / 'patches' / f'sing-box-1.14.4-{name}.patch')
-        for name in ['netstack', 'sstp', 'softether', 'masque', 'ikev2', 'vless-xray', 'vless-diagnostics', 'exit-ip', 'l2tp']
+        for name in ['netstack', 'sstp', 'softether', 'masque', 'ikev2', 'vless-xray', 'vless-diagnostics', 'vless-http-header', 'exit-ip', 'l2tp']
     },
     'ikev2_dependencies_sha256': sha(pathlib.Path(sys.argv[9]) / 'third_party' / 'ikev2-dependencies.tar.gz'),
     'build_tags': sys.argv[4], 'build_ldflags': sys.argv[5],

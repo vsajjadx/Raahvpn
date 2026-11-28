@@ -67,13 +67,15 @@ void main() {
     expect(outbound['password'], 'p@ss');
     expect(outbound['psk'], 'shared+key');
     expect(outbound['server_port'], 500);
-    final fromJson = ProfileImporter.parse(jsonEncode({
-      'type': 'l2tp',
-      'server': 'vpn.example.com',
-      'username': 'alice',
-      'password': 'pass',
-      'psk': 'shared',
-    })).single;
+    final fromJson = ProfileImporter.parse(
+      jsonEncode({
+        'type': 'l2tp',
+        'server': 'vpn.example.com',
+        'username': 'alice',
+        'password': 'pass',
+        'psk': 'shared',
+      }),
+    ).single;
     expect(fromJson.port, 500);
     expect(
       () => ProfileImporter.parse('l2tp://alice:pass@vpn.example.com'),
@@ -134,12 +136,42 @@ void main() {
     final outbound = (profiles.single.config['outbounds'] as List).first as Map;
     expect(outbound['transport'], isNull);
     expect(outbound['tls']['enabled'], true);
-    expect(
-      () => ProfileImporter.parse(
-        'vless://11111111-1111-4111-8111-111111111111@example.com:443?headerType=http',
-      ),
-      throwsFormatException,
+  });
+
+  test('VLESS TCP HTTP headers survive a mixed subscription import', () {
+    const http =
+        'vless://11111111-1111-4111-8111-111111111111@example.com:2096'
+        '?type=tcp&security=tls&headerType=http&sni=tls.example.com'
+        '&host=header.example.com&path=%2Fgateway#HTTP';
+    final ss = base64Url.encode(utf8.encode('chacha20-ietf-poly1305:fixture'));
+    final result = ProfileImporter.parseSubscription(
+      '$http\nss://$ss@ss.example.com:8443#Shadowsocks',
     );
+    expect(result.skipped, 0);
+    expect(result.profiles.map((profile) => profile.protocol), [
+      'vless',
+      'shadowsocks',
+    ]);
+    for (final platform in ['android', 'windows']) {
+      final config = ConfigBuilder.build(
+        result.profiles.first,
+        const VpnSettings(),
+        platform: platform,
+      );
+      final outbound = (config['outbounds'] as List).first as Map;
+      expect(outbound['tcp_http_header'], {
+        'host': 'header.example.com',
+        'path': '/gateway',
+      });
+      expect(outbound['tls']['server_name'], 'tls.example.com');
+      expect(outbound['transport'], isNull);
+    }
+    for (final conflicting in [
+      http.replaceFirst('type=tcp', 'type=ws'),
+      http.replaceFirst('%2Fgateway', '%2F%0D%0AHost%3Aevil'),
+    ]) {
+      expect(() => ProfileImporter.parse(conflicting), throwsFormatException);
+    }
   });
 
   test(

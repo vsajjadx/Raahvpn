@@ -540,10 +540,9 @@ class ProfileImporter {
           'allowInsecure',
           'insecure',
         });
-        if (q['headerType']?.isNotEmpty == true && q['headerType'] != 'none') {
-          throw const FormatException(
-            'VLESS TCP header obfuscation is not supported.',
-          );
+        final headerType = q['headerType'] ?? '';
+        if (!{'', 'none', 'http'}.contains(headerType)) {
+          throw const FormatException('Unsupported VLESS TCP header type.');
         }
         _uuid(auth);
         if (q['encryption'] != null && q['encryption'] != 'none') {
@@ -558,6 +557,26 @@ class ProfileImporter {
         }
         _tls(outbound, q, uri.host, defaultEnabled: false);
         _transport(outbound, q);
+        if (headerType == 'http') {
+          if (outbound.containsKey('transport') || outbound['flow'] != null) {
+            throw const FormatException(
+              'VLESS TCP HTTP headers require raw TCP without Vision.',
+            );
+          }
+          final defaultHost = uri.host.contains(':')
+              ? '[${uri.host}]'
+              : uri.host;
+          final host = q['host']?.isNotEmpty == true ? q['host']! : defaultHost;
+          final path = q['path']?.isNotEmpty == true ? q['path']! : '/';
+          if (host.length > 512 ||
+              !RegExp(r'^[A-Za-z0-9_.:\[\]-]+$').hasMatch(host) ||
+              path.length > 2048 ||
+              !path.startsWith('/') ||
+              !RegExp(r'^[!-~]+$').hasMatch(path)) {
+            throw const FormatException('Invalid VLESS TCP HTTP host or path.');
+          }
+          outbound['tcp_http_header'] = {'host': host, 'path': path};
+        }
         if (q.containsKey('fm')) {
           if (outbound.containsKey('transport')) {
             throw const FormatException('VLESS TCP headers require raw TCP.');
@@ -1021,7 +1040,7 @@ class ProfileImporter {
 
   static void _transport(Map<String, dynamic> node, Map<String, String> q) {
     switch (q['type'] ?? 'tcp') {
-      case '' || 'tcp':
+      case '' || 'tcp' || 'raw':
         break;
       case 'ws':
         node['transport'] = {

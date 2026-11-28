@@ -21,6 +21,7 @@
     "ikev2": "2c6a87c4d0e1342ef6ce3eb0fd1e728613b0e5337477dcbbf521be890ee20efc",
     "vless-xray": "d32d636b889f0adf7a289ea1688844aa410d706fb7cb9763589d395feb884eec",
     "vless-diagnostics": "c9167475d20a9b9d746154847581c3febc589fe959a1553f7fdfb8efa9b0ab09",
+    "vless-http-header": "baf10daa81840b84869a67d709787578c75c495f1d92ff79c8c5f9c7b283da3d",
     "exit-ip": "ff0b568686cba4a658a783612d4f111d078b31bfb9c9105a1d52ac5e8471c676",
     "l2tp": "745a6f1694e4c8f6149145d852b66a39bf1b4d9ef7ac6437b8373b52da8230cb"
   },
@@ -32,7 +33,7 @@
   "cronet_source_commit": "0d28acc44093df24b2526dea3d6ffefd6b0a54f0",
   "wintun": "0.14.1 embedded by sing-tun; no external wintun.dll required",
   "files": {
-    "sing-box.exe": "6fb84e564a1fd56538bb855f052be94a7e5ac77da65b68e9f93be781ad1c4137",
+    "sing-box.exe": "3de5cd397faa5fe35cd05f1d951504f22f31e9c9b27384841f880133baa0275b",
     "libcronet.dll": "3217c6260fbca5f16072e0b79735742f40109a63bb0ff88fd6b96dd6b54a2928",
     "LICENSE": "650d5e3b99a446fb38e820fa87a49562e0c79eab868fff58618ac487a58e554c",
     "tor/tor.exe": "a6fddb8087ece9e931b565a7289ed9e4da593c4d76db2ce16406884e83dd82b9",

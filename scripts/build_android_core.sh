@@ -61,7 +61,7 @@ done
 
 bash "$project_dir/scripts/stage_bundled_protocols.sh" "$core_dir" "$project_dir/android/app/src/main/assets/licenses"
 cd "$core_dir"
-go test -tags with_clash_api -ldflags=-checklinkname=0 ./experimental/clashapi ./protocol/tor -run 'TestRaah' -count=1
+go test -tags with_clash_api -ldflags=-checklinkname=0 ./experimental/clashapi ./protocol/tor ./protocol/vless -run 'TestRaah' -count=1
 # Reuse only tools whose Go module metadata matches the pinned upstream fork.
 mobile_bin="$(go env GOPATH)/bin"
 for mobile_tool in gomobile gobind; do
