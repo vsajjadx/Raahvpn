@@ -11,12 +11,12 @@ import (
 )
 
 const (
-	// The compact dashboard dimensions are client-area logical pixels. Windows
-	// adds its native frame; the window can still be resized.
+	// Client-area logical pixels. The opening size fits the dashboard and map
+	// with a two-line diagnostic, and the window can still be resized.
 	compactClientWidth  = 368
-	compactClientHeight = 384
+	compactClientHeight = 440
 	minimumClientWidth  = 338
-	minimumClientHeight = 245
+	minimumClientHeight = 396
 	windowBackground    = 0x1f1610 // COLORREF for #10161f
 )
 

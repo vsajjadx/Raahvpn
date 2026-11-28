@@ -202,7 +202,7 @@ func TestInstalledWebViewRendersConnectionStartup(t *testing.T) {
 		t.Fatalf("expected a Flutter frame at startup and after restore, got %+v", frames)
 	}
 	for index, f := range frames {
-		if !f.Visible || f.Width < minimumClientWidth || f.Height < minimumClientHeight {
+		if !f.Visible || f.Width != compactClientWidth || f.Height != compactClientHeight {
 			t.Fatalf("invalid WebView2 viewport for frame %d: %+v", index+1, f)
 		}
 		t.Logf("visible Flutter surface %d: %.0f × %.0f", index+1, f.Width, f.Height)

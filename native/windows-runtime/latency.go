@@ -50,6 +50,11 @@ type latencySession struct {
 	target string
 }
 
+const (
+	primaryLatencyURL   = "https://www.gstatic.com/generate_204"
+	alternateLatencyURL = "https://www.cloudflare.com/cdn-cgi/trace"
+)
+
 // The core performs this lookup through the selected outbound. The host only
 // contacts the existing authenticated loopback controller; it never queries a
 // public location service itself or starts a candidate connection.
@@ -107,17 +112,79 @@ func (s *latencySession) probe(ctx context.Context) LatencyResult {
 	defer cancel()
 	stop := context.AfterFunc(s.ctx, cancel)
 	defer stop()
-	result, code := s.attempt(ctx, "https://www.gstatic.com/generate_204")
-	// A new connection can recover an interrupted TCP header exchange. Keep
-	// the selected outbound and verify an actual HTTPS response on the retry.
-	retry := code == "RD-OUTBOUND-HEADER" || (strings.HasPrefix(code, "RD-HTTPS-") && code != "RD-HTTPS-CERTIFICATE")
-	if result.State == "failed" && retry && ctx.Err() == nil {
-		result, _ = s.attempt(ctx, "https://www.cloudflare.com/cdn-cgi/trace")
+	var result LatencyResult
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 6*time.Second {
+		result = s.probeWithinShortDeadline(ctx, time.Until(deadline)*2/5)
+	} else {
+		var code string
+		result, code = s.attempt(ctx, primaryLatencyURL)
+		if retryLatency(code) && ctx.Err() == nil {
+			result, _ = s.attempt(ctx, alternateLatencyURL)
+		}
 	}
 	if s.ctx.Err() != nil {
 		return latencyUnavailable()
 	}
 	return result
+}
+
+func retryLatency(code string) bool {
+	return code == "RD-OUTBOUND-HEADER" || code == "RD-TEST-TIMEOUT" ||
+		(strings.HasPrefix(code, "RD-HTTPS-") && code != "RD-HTTPS-CERTIFICATE")
+}
+
+func (s *latencySession) probeWithinShortDeadline(ctx context.Context, alternativeDelay time.Duration) LatencyResult {
+	type attemptResult struct {
+		latency LatencyResult
+		code    string
+	}
+	primary := make(chan attemptResult, 1)
+	go func() {
+		result, code := s.attempt(ctx, primaryLatencyURL)
+		primary <- attemptResult{result, code}
+	}()
+	alternate := make(chan LatencyResult, 1)
+	timer := time.NewTimer(alternativeDelay)
+	defer timer.Stop()
+	startTimer := timer.C
+	startAlternative := func() {
+		if startTimer == nil {
+			return
+		}
+		startTimer = nil
+		go func() {
+			result, _ := s.attempt(ctx, alternateLatencyURL)
+			alternate <- result
+		}()
+	}
+	// Start a second HTTPS check on the same outbound if the first stalls.
+	// A slow primary can still succeed even when the alternate check fails.
+	var primaryFailure, alternateFailure LatencyResult
+	for {
+		select {
+		case <-ctx.Done():
+			if primaryFailure.State != "" {
+				return primaryFailure
+			}
+			return latencyFailure("RD-TEST-TIMEOUT")
+		case <-startTimer:
+			startAlternative()
+		case attempt := <-primary:
+			if !retryLatency(attempt.code) {
+				return attempt.latency
+			}
+			primaryFailure = attempt.latency
+			startAlternative()
+		case result := <-alternate:
+			if result.State == "ok" {
+				return result
+			}
+			alternateFailure = result
+		}
+		if primaryFailure.State != "" && alternateFailure.State != "" {
+			return alternateFailure
+		}
+	}
 }
 
 func safeLatencyCode(code string) bool {
@@ -176,7 +243,15 @@ func (s *latencySession) attempt(ctx context.Context, destination string) (Laten
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	code := "RD-TEST-ERROR"
-	endpoint := "http://127.0.0.1:" + strconv.Itoa(s.port) + "/proxies/" + url.PathEscape(s.target) + "/delay?" + url.Values{"url": {destination}, "timeout": {"5000"}}.Encode()
+	deadline, _ := ctx.Deadline()
+	// Leave time to read the controller response and avoid continuing the core
+	// request after the host has already moved on to the alternative.
+	probeTimeout := min(5000, (time.Until(deadline) - 100*time.Millisecond).Milliseconds())
+	if probeTimeout <= 0 {
+		return latencyFailure("RD-TEST-TIMEOUT"), "RD-TEST-TIMEOUT"
+	}
+	query := url.Values{"url": {destination}, "timeout": {strconv.FormatInt(probeTimeout, 10)}}
+	endpoint := "http://127.0.0.1:" + strconv.Itoa(s.port) + "/proxies/" + url.PathEscape(s.target) + "/delay?" + query.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return latencyFailure(code), code

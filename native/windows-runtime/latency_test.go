@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testSession(server *httptest.Server, ctx context.Context) *latencySession {
@@ -174,5 +175,57 @@ func TestHTTPSDoesNotRetryOutboundOrCertificateFailure(t *testing.T) {
 		if got.State != "failed" || count != 1 || strings.Contains(got.Message, "private-secret") {
 			t.Fatalf("%+v attempts=%d", got, count)
 		}
+	}
+}
+
+func TestShortLatencyProbeRecoversFromSlowHeaderExchange(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer private-test-key" || r.URL.Path != "/proxies/proxy / selected/delay" {
+			t.Error("changed proxy identity")
+		}
+		if r.URL.Query().Get("url") == "https://www.gstatic.com/generate_204" {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(700 * time.Millisecond):
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.Write([]byte(`{"code":"RD-OUTBOUND-HEADER"}`))
+			}
+			return
+		}
+		if r.URL.Query().Get("url") != "https://www.cloudflare.com/cdn-cgi/trace" {
+			t.Error("unexpected alternative HTTPS destination")
+		}
+		w.Write([]byte(`{"delay":29}`))
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	got := testSession(server, context.Background()).probe(ctx)
+	if got.State != "ok" || got.Milliseconds == nil || *got.Milliseconds != 29 {
+		t.Fatalf("slow primary prevented alternate HTTPS measurement: %+v", got)
+	}
+}
+
+func TestShortLatencyProbeKeepsSlowWorkingPrimary(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("url") != "https://www.gstatic.com/generate_204" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte(`{"code":"RD-OUTBOUND-HEADER"}`))
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(450 * time.Millisecond):
+			w.Write([]byte(`{"delay":450}`))
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	got := testSession(server, context.Background()).probe(ctx)
+	if got.State != "ok" || got.Milliseconds == nil || *got.Milliseconds != 450 {
+		t.Fatalf("alternative failure interrupted working primary: %+v", got)
 	}
 }
