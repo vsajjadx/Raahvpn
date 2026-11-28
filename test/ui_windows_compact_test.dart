@@ -122,6 +122,10 @@ void main() {
       expect(switchRect.right, card.right);
       expect(fastestRect.width, switchRect.width);
       expect(fastestRect.top, greaterThan(card.bottom));
+      final usageRow = tester.getRect(find.byType(LinearProgressIndicator));
+      final picker = tester.getRect(find.byTooltip('Choose server'));
+      expect(usageRow.top, greaterThan(switchRect.bottom));
+      expect(usageRow.bottom, lessThan(picker.top));
       expect(
         tester.getTopLeft(switchFastest).dy,
         tester.getTopLeft(fastest).dy,

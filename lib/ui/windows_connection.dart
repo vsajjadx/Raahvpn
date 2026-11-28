@@ -122,84 +122,70 @@ class WindowsConnection extends StatelessWidget {
             child: CustomPaint(
               painter: _SignalContours(accent),
               child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 118),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: subscriptionUsage == null ? 14 : 10,
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child:
-                                status.state == 'disconnected' &&
-                                    publicIp != null
-                                ? FutureBuilder<String?>(
-                                    future: publicIp,
-                                    builder: (context, snapshot) => details(
-                                      snapshot.connectionState ==
-                                              ConnectionState.done
-                                          ? snapshot.data
-                                          : null,
-                                    ),
-                                  )
-                                : details(connected ? exitIpAddress : null),
-                          ),
-                          const SizedBox(width: 10),
-                          SizedBox.square(
-                            dimension: 62,
-                            child: IconButton(
-                              tooltip: powerLabel,
-                              style: IconButton.styleFrom(
-                                backgroundColor: connected
-                                    ? Colors.transparent
-                                    : const Color(0xfff18b93),
-                                foregroundColor: const Color(0xff122735),
-                                disabledBackgroundColor: const Color(
-                                  0xff2c3d50,
+                constraints: BoxConstraints(
+                  minHeight: subscriptionUsage == null ? 118 : 100,
+                ),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: subscriptionUsage == null ? 14 : 10,
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child:
+                            status.state == 'disconnected' && publicIp != null
+                            ? FutureBuilder<String?>(
+                                future: publicIp,
+                                builder: (context, snapshot) => details(
+                                  snapshot.connectionState ==
+                                          ConnectionState.done
+                                      ? snapshot.data
+                                      : null,
                                 ),
-                                disabledForegroundColor: const Color(
-                                  0xffaec2d9,
-                                ),
-                              ),
-                              onPressed: onPower,
-                              icon: status.isBusy
-                                  ? SizedBox.square(
-                                      dimension: 22,
-                                      child: CircularProgressIndicator(
-                                        color: onPower == null
-                                            ? accent
-                                            : const Color(0xff122735),
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : connected
-                                  ? const SizedBox.square(
-                                      key: ValueKey('connected-shield'),
-                                      dimension: 53,
-                                      child: CustomPaint(
-                                        painter: _ConnectedShield(),
-                                      ),
-                                    )
-                                  : const Icon(
-                                      Icons.power_settings_new_rounded,
-                                      size: 32,
-                                    ),
-                            ),
+                              )
+                            : details(connected ? exitIpAddress : null),
+                      ),
+                      const SizedBox(width: 10),
+                      SizedBox.square(
+                        dimension: 62,
+                        child: IconButton(
+                          tooltip: powerLabel,
+                          style: IconButton.styleFrom(
+                            backgroundColor: connected
+                                ? Colors.transparent
+                                : const Color(0xfff18b93),
+                            foregroundColor: const Color(0xff122735),
+                            disabledBackgroundColor: const Color(0xff2c3d50),
+                            disabledForegroundColor: const Color(0xffaec2d9),
                           ),
-                        ],
+                          onPressed: onPower,
+                          icon: status.isBusy
+                              ? SizedBox.square(
+                                  dimension: 22,
+                                  child: CircularProgressIndicator(
+                                    color: onPower == null
+                                        ? accent
+                                        : const Color(0xff122735),
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : connected
+                              ? const SizedBox.square(
+                                  key: ValueKey('connected-shield'),
+                                  dimension: 53,
+                                  child: CustomPaint(
+                                    painter: _ConnectedShield(),
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.power_settings_new_rounded,
+                                  size: 32,
+                                ),
+                        ),
                       ),
-                    ),
-                    if (subscriptionUsage case final usage?)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
-                        child: SubscriptionMeter(usage: usage),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -226,6 +212,10 @@ class WindowsConnection extends StatelessWidget {
             onPressed: onReleaseNetwork,
             child: const Text('Allow internet without VPN'),
           ),
+        if (subscriptionUsage case final usage?) ...[
+          const SizedBox(height: 8),
+          SubscriptionMeter(usage: usage),
+        ],
         const SizedBox(height: 10),
         Tooltip(
           message: profile == null ? 'Import a profile' : 'Choose server',
