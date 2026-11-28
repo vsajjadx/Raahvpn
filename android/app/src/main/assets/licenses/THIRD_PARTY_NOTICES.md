@@ -32,6 +32,10 @@ Flutter/Dart and Flutter packages retain their individual licenses. Flutter coll
 | Roboto fallback font bundled with the web preview | Apache License 2.0; full text in [web/fonts/ROBOTO-LICENSE.txt](web/fonts/ROBOTO-LICENSE.txt), [source](https://github.com/googlefonts/roboto-2) |
 | Country flag images from FlagCDN | Public domain flag artwork, with [source attribution](assets/flags/ATTRIBUTION.md). |
 
+## Offline IP map
+
+The map uses the [DB-IP City Lite database](https://db-ip.com/) under CC BY 4.0 and public-domain [Natural Earth data](https://www.naturalearthdata.com/). Source versions, modifications, and regeneration instructions are recorded in [the bundled attribution](assets/ip_map/ATTRIBUTION.md).
+
 ## Before distributing binaries
 
 Retain this notice, the GPL, upstream notices, both font licenses and all notices required by the actual compiled dependency set. For GPL-covered binaries, provide the complete corresponding source in a form and delivery method satisfying GPLv3, including relevant modifications and build/install scripts. For an Android build embedding libbox, the GPL obligations apply to the combined distributed program. The Windows client is also offered under GPL-3.0-or-later. The delivery archive includes the exact primary sing-box source in `third_party/sing-box-v1.14.4.tar.gz`; see [source distribution details](docs/SOURCE_DISTRIBUTION.md) for its provenance and architecture limits.
