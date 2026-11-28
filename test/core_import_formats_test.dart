@@ -56,6 +56,31 @@ void main() {
     }
   });
 
+  test('L2TP/IPsec imports a link or JSON with all credentials', () {
+    final profile = ProfileImporter.parse(
+      'l2tp://alice:p%40ss@vpn.example.com?psk=shared%2Bkey#Office',
+    ).single;
+    final outbound = (profile.config['outbounds'] as List).single;
+    expect(profile.name, 'Office');
+    expect(profile.protocol, 'l2tp');
+    expect(outbound['username'], 'alice');
+    expect(outbound['password'], 'p@ss');
+    expect(outbound['psk'], 'shared+key');
+    expect(outbound['server_port'], 500);
+    final fromJson = ProfileImporter.parse(jsonEncode({
+      'type': 'l2tp',
+      'server': 'vpn.example.com',
+      'username': 'alice',
+      'password': 'pass',
+      'psk': 'shared',
+    })).single;
+    expect(fromJson.port, 500);
+    expect(
+      () => ProfileImporter.parse('l2tp://alice:pass@vpn.example.com'),
+      throwsFormatException,
+    );
+  });
+
   test('VLESS accepts explicit no header without inventing a transport', () {
     final profiles = ProfileImporter.parse(
       base64Encode(

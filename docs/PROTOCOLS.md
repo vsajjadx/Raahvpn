@@ -24,6 +24,7 @@ These formats are supported by the bundled sing-box 1.14.4 engine and Raah adapt
 | Tailscale | JSON endpoint with `type: tailscale` | Use an auth key and prepared parameters. Interactive login and the Tailscale SSH server are outside this release. |
 | Tor | `tor://` or JSON with `type: tor` | The bundled Tor client carries TCP. |
 | IKEv2 / IPsec | JSON with `type: ikev2` | Uses EAP-MSCHAPv2 with a valid certificate or `psk` with `local_id`. ESP uses UDP encapsulation with NAT-T. |
+| L2TP / IPsec | `l2tp://user:password@host?psk=key` or JSON with `type: l2tp` | Requires an IPv4 peer with IKEv1 Main Mode, an IPsec pre-shared key, UDP NAT-T, AES-CBC/MODP-2048, and PPP MS-CHAPv2. Carries IPv4 TCP and UDP. The current implementation requires reconnection when the IPsec SA expires. |
 | SSTP | `sstp://user:password@host` or JSON | Requires valid TLS and MS-CHAPv2. Carries IPv4 TCP and UDP. |
 | SoftEther | `softether://user:password@host?hub=DEFAULT` or JSON | Requires valid TLS, a username and password, and a hub with DHCP. Carries IPv4 TCP and UDP. |
 | MASQUE | JSON with `type: masque` | CONNECT-IP over HTTP/3 is the default. CONNECT-UDP carries UDP. |
@@ -40,7 +41,6 @@ Subscriptions can return JSON or lists of recognized links, including supported 
 
 | Protocol | Status |
 | --- | --- |
-| L2TP / IPsec | Requires an adapter outside the bundled engine. |
 | PPTP | GRE requires system privileges on Android. The Windows package has no PPTP RAS adapter. |
 
 WebSocket, HTTP/2, gRPC, and Reality/TLS are transport or security options. Use the options specified by the server.

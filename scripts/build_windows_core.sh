@@ -73,7 +73,7 @@ manifest = {
     'tor_wfp_source_sha256': {file.name: sha(file) for file in sorted(pathlib.Path(sys.argv[8]).glob('*.go'))},
     'bundled_protocol_patches': {
         name: sha(pathlib.Path(sys.argv[9]) / 'patches' / f'sing-box-1.14.4-{name}.patch')
-        for name in ['netstack', 'sstp', 'softether', 'masque', 'ikev2', 'vless-xray', 'vless-diagnostics', 'exit-ip']
+        for name in ['netstack', 'sstp', 'softether', 'masque', 'ikev2', 'vless-xray', 'vless-diagnostics', 'exit-ip', 'l2tp']
     },
     'ikev2_dependencies_sha256': sha(pathlib.Path(sys.argv[9]) / 'third_party' / 'ikev2-dependencies.tar.gz'),
     'build_tags': sys.argv[4], 'build_ldflags': sys.argv[5],

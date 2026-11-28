@@ -159,6 +159,23 @@ void main() {
     FlutterSecureStorage.setMockInitialValues({});
   });
 
+  testWidgets('Protocols lists Tor as bundled and L2TP as importable', (
+    tester,
+  ) async {
+    final vpn = VpnController(runtime: _Runtime());
+    addTearDown(vpn.dispose);
+    await tester.pumpWidget(_page(ProtocolsPage(vpn: vpn)));
+    await tester.enterText(find.byType(TextField), 'tor');
+    await tester.pumpAndSettle();
+    expect(find.text('Tor'), findsOneWidget);
+    expect(find.text('Bundled'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), 'L2TP');
+    await tester.pumpAndSettle();
+    expect(find.text('L2TP / IPsec'), findsOneWidget);
+    expect(find.text('Link + JSON'), findsOneWidget);
+  });
+
   testWidgets(
     'routing mode and installed app selection persist without duplicate entries',
     (tester) async {

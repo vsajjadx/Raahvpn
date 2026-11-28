@@ -21,7 +21,7 @@ The screenshots use demonstration profiles.
 - Use encrypted DNS, IPv6, custom MTU, and optional LAN bypass. The connection screen displays the connected country flag when the location is known.
 - Toggle the VPN from Android Quick Settings or minimize the Windows app to the system tray.
 
-The bundled engine is based on **sing-box 1.14.4**. It includes VLESS/Reality, VMess, Trojan, Shadowsocks, SSH, WireGuard, OpenVPN, Tor, IKEv2/IPsec, SSTP, SoftEther, and standard MASQUE. See the supported import formats and protocol requirements in the [protocol reference](docs/PROTOCOLS.md).
+The bundled engine is based on **sing-box 1.14.4**. It includes VLESS/Reality, VMess, Trojan, Shadowsocks, SSH, WireGuard, OpenVPN, Tor, IKEv2/IPsec, L2TP/IPsec, SSTP, SoftEther, and standard MASQUE. See the supported import formats and protocol requirements in the [protocol reference](docs/PROTOCOLS.md).
 
 ## Install and connect
 

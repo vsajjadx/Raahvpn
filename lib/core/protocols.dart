@@ -95,7 +95,7 @@ const protocols = <ProtocolInfo>[
     'Tor',
     'Built in',
     uri: true,
-    note: 'Import tor:// for a Tor profile. Tor carries TCP traffic.',
+    note: 'Bundled Tor client. Import tor:// to route TCP traffic through Tor.',
   ),
   ProtocolInfo(
     'snell',
@@ -113,16 +113,16 @@ const protocols = <ProtocolInfo>[
   ProtocolInfo(
     'l2tp',
     'L2TP / IPsec',
-    'Separate engine',
-    external: true,
-    note: 'Unavailable in this build.',
+    'Built in',
+    uri: true,
+    note: 'Requires an IPsec pre-shared key, username, and password. Carries IPv4 traffic.',
   ),
   ProtocolInfo(
     'pptp',
     'PPTP',
-    'Separate engine',
+    'Unavailable',
     external: true,
-    note: 'Unavailable in this build.',
+    note: 'A system GRE adapter is required.',
   ),
   ProtocolInfo(
     'sstp',
@@ -163,6 +163,7 @@ const supportedOutboundTypes = {
   'shadowtls',
   'tor',
   'ikev2',
+  'l2tp',
   'sstp',
   'softether',
   'masque',

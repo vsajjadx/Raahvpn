@@ -437,13 +437,12 @@ class ProfileImporter {
         'Specify the transport in the link query or JSON. This protocol does not support a link path.',
       );
     }
-    final defaultPort = type == 'socks'
-        ? 1080
-        : type == 'ssh'
-        ? 22
-        : scheme == 'http'
-        ? 80
-        : 443;
+    final defaultPort = switch (type) {
+      'socks' => 1080,
+      'ssh' => 22,
+      'l2tp' => 500,
+      _ => scheme == 'http' ? 80 : 443,
+    };
     final port = uri.hasPort ? uri.port : defaultPort;
     _checkPort(port);
     final outbound = <String, dynamic>{
@@ -811,8 +810,11 @@ class ProfileImporter {
             'server_name': q['sni'] ?? uri.host,
           };
         }
-      case 'sstp' || 'softether':
-        _query(q, {'sni', if (type == 'softether') 'hub'});
+      case 'sstp' || 'softether' || 'l2tp':
+        _query(q, {
+          if (type == 'l2tp') 'psk' else 'sni',
+          if (type == 'softether') 'hub',
+        });
         final colon = uri.userInfo.indexOf(':');
         final user = colon < 0 ? uri.userInfo : uri.userInfo.substring(0, colon);
         outbound['username'] = user.isEmpty
@@ -822,7 +824,11 @@ class ProfileImporter {
             ? options.password
             : Uri.decodeComponent(uri.userInfo.substring(colon + 1));
         if (type == 'softether') outbound['hub'] = q['hub'];
-        _tls(outbound, q, uri.host, defaultEnabled: true);
+        if (type == 'l2tp') {
+          outbound['psk'] = q['psk'];
+        } else {
+          _tls(outbound, q, uri.host, defaultEnabled: true);
+        }
       default:
         throw FormatException(
           'The app cannot import $scheme links. Use a sing-box JSON configuration.',
@@ -1242,12 +1248,13 @@ class ProfileImporter {
       }
       return;
     }
-    if (!{'ikev2', 'sstp', 'softether', 'masque'}.contains(type)) return;
+    if (!{'ikev2', 'l2tp', 'sstp', 'softether', 'masque'}.contains(type)) return;
     final server = node['server'];
     if (server is! String || server.isEmpty || RegExp(r'\s').hasMatch(server)) {
       throw FormatException('$type requires a valid server address.');
     }
-    final port = node['server_port'] ?? (type == 'ikev2' ? 500 : 443);
+    final port =
+        node['server_port'] ?? (type == 'ikev2' || type == 'l2tp' ? 500 : 443);
     if (port is! int) {
       throw const FormatException('server_port must be an integer.');
     }
@@ -1264,6 +1271,14 @@ class ProfileImporter {
           : !hasString('username') || !hasString('password')) {
         throw const FormatException(
           'IKEv2 requires username/password or a pre-shared key and local ID.',
+        );
+      }
+      return;
+    }
+    if (type == 'l2tp') {
+      if (!hasString('psk') || !hasString('username') || !hasString('password')) {
+        throw const FormatException(
+          'L2TP/IPsec requires a pre-shared key, username, and password.',
         );
       }
       return;

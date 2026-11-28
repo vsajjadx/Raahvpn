@@ -1070,8 +1070,7 @@ class ProtocolsPage extends StatefulWidget {
 }
 
 class _ProtocolsPageState extends State<ProtocolsPage> {
-  bool _unavailable(ProtocolInfo protocol) =>
-      protocol.external || protocol.id == 'tor';
+  bool _unavailable(ProtocolInfo protocol) => protocol.external;
   String _filter = 'all';
   String _search = '';
   @override
@@ -1203,9 +1202,9 @@ class _ProtocolsPageState extends State<ProtocolsPage> {
                       const SizedBox(width: 8),
                       Tag(
                         protocol.id == 'tor'
-                            ? 'Tor binary required'
+                            ? 'Bundled'
                             : protocol.external
-                            ? 'Separate engine'
+                            ? 'Unavailable'
                             : protocol.uri
                             ? 'Link + JSON'
                             : 'JSON',
