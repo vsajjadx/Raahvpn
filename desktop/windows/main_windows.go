@@ -132,7 +132,6 @@ func main() {
 	}
 	hwnd := uintptr(window.Window())
 	defer window.Destroy()
-	configureCompactWindow(window)
 	tray := installNotificationArea(hwnd)
 	defer tray.Close()
 	ownerWindow.Store(hwnd)
@@ -141,11 +140,13 @@ func main() {
 }
 
 func newRaahWindow(dataDirectory string) webview2.WebView {
+	// Apply the WebView2 color before its first surface is created.
+	os.Setenv("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF10161F")
 	return webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug: false, AutoFocus: true, DataPath: dataDirectory,
 		WindowOptions: webview2.WindowOptions{
 			Title: "Raah VPN", Width: compactClientWidth, Height: compactClientHeight,
-			IconId: 1, Center: true, Borderless: true,
+			IconId: 1, Center: true, Borderless: true, BeforeShow: configureCompactWindow,
 		},
 	})
 }

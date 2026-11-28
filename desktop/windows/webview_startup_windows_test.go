@@ -11,6 +11,9 @@ import (
 	"runtime"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/jchv/go-webview2/webviewloader"
 )
@@ -65,7 +68,6 @@ func TestInstalledWebViewRendersConnectionStartup(t *testing.T) {
 	}
 	hwnd := uintptr(window.Window())
 	defer user32.NewProc("DestroyWindow").Call(hwnd)
-	configureCompactWindow(window)
 	windowVisible := func() bool {
 		visible, _, _ := user32.NewProc("IsWindowVisible").Call(hwnd)
 		return visible != 0
@@ -79,10 +81,32 @@ func TestInstalledWebViewRendersConnectionStartup(t *testing.T) {
 		Height  float64
 	}
 	var frames []frame
-	report := func(visible bool, width, height float64) {
+	var initialCenter, initialTop, readyTop uintptr
+	var documentColor string
+	sample := func() (center, top uintptr) {
+		dwmFlush := windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmFlush")
+		if dwmFlush.Find() == nil {
+			dwmFlush.Call()
+		}
+		var bounds captionRect
+		user32.NewProc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
+		dc, _, _ := user32.NewProc("GetDC").Call(0)
+		if dc == 0 {
+			return ^uintptr(0), ^uintptr(0)
+		}
+		defer user32.NewProc("ReleaseDC").Call(0, dc)
+		getPixel := windows.NewLazySystemDLL("gdi32.dll").NewProc("GetPixel")
+		x := uintptr((bounds.left + bounds.right) / 2)
+		center, _, _ = getPixel.Call(dc, x, uintptr((bounds.top+bounds.bottom)/2))
+		top, _, _ = getPixel.Call(dc, x, uintptr(bounds.top+2))
+		return
+	}
+	report := func(visible bool, width, height float64, background string) {
 		frames = append(frames, frame{visible, width, height})
 		switch len(frames) {
 		case 1:
+			documentColor = background
+			_, readyTop = sample()
 			window.Dispatch(func() {
 				show := user32.NewProc("ShowWindow")
 				show.Call(hwnd, 0) // Simulate hiding to the tray.
@@ -100,14 +124,32 @@ func TestInstalledWebViewRendersConnectionStartup(t *testing.T) {
 		window.reportSurface = () => requestAnimationFrame(() => requestAnimationFrame(() => {
 			const view = document.querySelector('flutter-view');
 			const bounds = view?.getBoundingClientRect();
-			window.recordRaahFrame(document.visibilityState === 'visible', bounds?.width ?? 0, bounds?.height ?? 0);
+			window.recordRaahFrame(document.visibilityState === 'visible', bounds?.width ?? 0, bounds?.height ?? 0, getComputedStyle(document.body).backgroundColor);
 		}));
 		window.addEventListener('flutter-first-frame', window.reportSurface, {once: true});
 	`)
 	timeout := time.AfterFunc(45*time.Second, func() { window.Dispatch(window.Terminate) })
 	defer timeout.Stop()
-	window.Navigate(host.URL())
+	// Sample the exposed WebView2 surface before HTML or Flutter can paint.
+	window.Dispatch(func() {
+		user32.NewProc("SetForegroundWindow").Call(hwnd)
+		initialCenter, initialTop = sample()
+		window.Navigate(host.URL())
+	})
 	window.Run()
+	if documentColor != "rgb(16, 22, 31)" {
+		t.Errorf("document background = %q", documentColor)
+	}
+	for _, pixel := range []struct {
+		label string
+		color uintptr
+	}{{"before navigation", initialCenter}, {"top edge before navigation", initialTop}, {"top edge after Flutter", readyTop}} {
+		t.Logf("%s: COLORREF %#08x", pixel.label, pixel.color)
+		if pixel.color == ^uintptr(0) || pixel.color&0xff > 65 ||
+			(pixel.color>>8)&0xff > 65 || (pixel.color>>16)&0xff > 65 {
+			t.Errorf("expected a dark pixel %s, got %#08x", pixel.label, pixel.color)
+		}
+	}
 
 	if len(frames) != 2 {
 		t.Fatalf("expected a Flutter frame at startup and after restore, got %+v", frames)

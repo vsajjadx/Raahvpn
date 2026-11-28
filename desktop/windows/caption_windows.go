@@ -109,6 +109,37 @@ func windowFrameProc(hwnd, msg, wParam, lParam, id, ref uintptr) uintptr {
 			styles[1] = customCaptionStyle(styles[1]) // WebView2 HintMin restores WS_MAXIMIZEBOX.
 			frameMemory.Call(lParam, uintptr(unsafe.Pointer(&styles)), unsafe.Sizeof(styles))
 		}
+	case 0x0083: // WM_NCCALCSIZE
+		// Keep native side/bottom sizing, and let WebView2 paint to the
+		// top edge. Both message forms begin with the new window RECT.
+		if lParam == 0 {
+			break
+		}
+		var rect captionRect
+		frameMemory.Call(uintptr(unsafe.Pointer(&rect)), lParam, unsafe.Sizeof(rect))
+		top := rect.top
+		frameDefault(hwnd, msg, wParam, lParam)
+		frameMemory.Call(uintptr(unsafe.Pointer(&rect)), lParam, unsafe.Sizeof(rect))
+		rect.top = top
+		frameMemory.Call(lParam, uintptr(unsafe.Pointer(&rect)), unsafe.Sizeof(rect))
+		return 0
+	case 0x0086: // WM_NCACTIVATE
+		// Update the activation state without asking USER32 to repaint
+		// a stock non-client strip over the client-drawn top edge.
+		return frameDefault(hwnd, msg, wParam, ^uintptr(0))
+	case 0x0084: // WM_NCHITTEST
+		hit := frameDefault(hwnd, msg, wParam, lParam)
+		if hit == 13 || hit == 14 { // HTTOPLEFT / HTTOPRIGHT
+			return hit
+		}
+		var rect captionRect
+		ok, _, _ := user32.NewProc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&rect)))
+		x, y := int32(int16(lParam)), int32(int16(lParam>>16))
+		if ok != 0 && x >= rect.left && x < rect.right &&
+			y >= rect.top && y-rect.top < physicalPixels(4, windowDPI(hwnd)) {
+			return 12 // HTTOP
+		}
+		return hit
 	case windowControlMessage:
 		frame.control(wParam)
 		return 0

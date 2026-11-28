@@ -3,6 +3,7 @@
 package main
 
 import (
+	"sync"
 	"unsafe"
 
 	webview2 "github.com/jchv/go-webview2"
@@ -16,6 +17,12 @@ const (
 	compactClientHeight = 384
 	minimumClientWidth  = 338
 	minimumClientHeight = 245
+	windowBackground    = 0x1f1610 // COLORREF for #10161f
+)
+
+var (
+	windowBackgroundOnce  sync.Once
+	windowBackgroundBrush uintptr
 )
 
 type nativeRect = captionRect
@@ -53,9 +60,12 @@ func outerWindowSize(hwnd uintptr, width, height int, dpi uint32) (int, int) {
 		// A failed optional geometry call must not prevent opening the window.
 		extraHeight := 39
 		if findWindowFrame(hwnd) != nil {
-			extraHeight = 16
+			extraHeight = 8
 		}
 		return int(physicalPixels(width+16, dpi)), int(physicalPixels(height+extraHeight, dpi))
+	}
+	if findWindowFrame(hwnd) != nil {
+		rect.top = 0
 	}
 	return int(rect.right - rect.left), int(rect.bottom - rect.top)
 }
@@ -78,7 +88,7 @@ func configureCompactWindow(window webview2.WebView) {
 		_, _, _ = user32.NewProc("DeleteMenu").Call(menu, 0xf030, 0) // SC_MAXIMIZE, MF_BYCOMMAND
 	}
 	width, height := outerWindowSize(hwnd, compactClientWidth, compactClientHeight, dpi)
-	darkNativeTitleBar(hwnd)
+	configureWindowAppearance(hwnd)
 	flags := uintptr(0x0004 | 0x0010 | 0x0020) // no Z-order change/activation, refresh frame
 	var x, y int32
 	monitor, _, _ := user32.NewProc("MonitorFromWindow").Call(hwnd, 2) // nearest monitor
@@ -93,19 +103,29 @@ func configureCompactWindow(window webview2.WebView) {
 	_, _, _ = user32.NewProc("SetWindowPos").Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(width), uintptr(height), flags)
 }
 
-func darkNativeTitleBar(hwnd uintptr) {
-	if findWindowFrame(hwnd) != nil {
-		return
+func configureWindowAppearance(hwnd uintptr) {
+	// Paint the native surface even before the WebView2 controller exists.
+	windowBackgroundOnce.Do(func() {
+		windowBackgroundBrush, _, _ = windows.NewLazySystemDLL("gdi32.dll").NewProc("CreateSolidBrush").Call(windowBackground)
+	})
+	if windowBackgroundBrush != 0 {
+		user32.NewProc("SetClassLongPtrW").Call(hwnd, ^uintptr(9), windowBackgroundBrush) // GCLP_HBRBACKGROUND
 	}
 	setAttribute := windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
 	if setAttribute.Find() != nil {
 		return
 	}
-	enabled := int32(1)
-	result, _, _ := setAttribute.Call(hwnd, 20, uintptr(unsafe.Pointer(&enabled)), unsafe.Sizeof(enabled))
+	dark := int32(1)
+	result, _, _ := setAttribute.Call(hwnd, 20, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark))
 	if result != 0 {
-		// Windows 10 builds before 20H1 used attribute 19. Unsupported values
-		// simply return an HRESULT; native controls remain fully functional.
-		_, _, _ = setAttribute.Call(hwnd, 19, uintptr(unsafe.Pointer(&enabled)), unsafe.Sizeof(enabled))
+		setAttribute.Call(hwnd, 19, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark))
 	}
+	// Prevent DWM from blending a bright outline into the first visible
+	// frames while opening or restoring the window.
+	setAttribute.Call(hwnd, 3, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark)) // DWMWA_TRANSITIONS_FORCEDISABLED
+	renderingDisabled := int32(1)                                                   // DWMNCRP_DISABLED
+	setAttribute.Call(hwnd, 2, uintptr(unsafe.Pointer(&renderingDisabled)), unsafe.Sizeof(renderingDisabled))
+	// Windows 11 draws this outline separately from the resize frame.
+	noBorder := uint32(0xfffffffe) // DWMWA_COLOR_NONE
+	setAttribute.Call(hwnd, 34, uintptr(unsafe.Pointer(&noBorder)), unsafe.Sizeof(noBorder))
 }

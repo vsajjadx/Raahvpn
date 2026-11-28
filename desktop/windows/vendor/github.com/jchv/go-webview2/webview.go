@@ -67,6 +67,7 @@ type WindowOptions struct {
 	IconId     uint
 	Center     bool
 	Borderless bool
+	BeforeShow func(WebView)
 }
 
 type WebViewOptions struct {
@@ -346,6 +347,9 @@ func (w *webview) CreateWithOptions(opts WindowOptions) bool {
 		0,
 	)
 	setWindowContext(w.hwnd, w)
+	if opts.BeforeShow != nil {
+		opts.BeforeShow(w)
+	}
 
 	// WebView2 attaches to a visible, final-style HWND. Showing the frame
 	// after controller creation can leave the compositor on its blank surface.

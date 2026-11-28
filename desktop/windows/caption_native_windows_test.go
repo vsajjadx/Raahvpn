@@ -64,10 +64,19 @@ func TestWindowFrameStaysCaptionlessWithClientControls(t *testing.T) {
 	var rect captionRect
 	user32.NewProc("GetClientRect").Call(hwnd, uintptr(unsafe.Pointer(&rect)))
 	wantWidth, wantHeight := outerWindowSize(hwnd, int(rect.right), int(rect.bottom), windowDPI(hwnd))
+	var clientOrigin captionPoint
+	user32.NewProc("ClientToScreen").Call(hwnd, uintptr(unsafe.Pointer(&clientOrigin)))
 	var outer captionRect
 	user32.NewProc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&outer)))
 	if dw, dh := wantWidth-int(outer.right-outer.left), wantHeight-int(outer.bottom-outer.top); dw < -2 || dw > 2 || dh < -2 || dh > 2 {
 		t.Fatalf("unexpected reserved space outside the client area: %d x %d", dw, dh)
+	}
+	if clientOrigin.y != outer.top {
+		t.Fatalf("top resize frame still occupies %d pixels", clientOrigin.y-outer.top)
+	}
+	point := uintptr(uint16(outer.left+(outer.right-outer.left)/2)) | uintptr(uint16(outer.top+2))<<16
+	if hit, _, _ := send.Call(hwnd, 0x0084, 0, point); hit != 12 {
+		t.Fatalf("top edge lost its resize hit: %d", hit)
 	}
 	send.Call(hwnd, windowControlMessage, minimizeWindowControl, 0)
 	if iconic, _, _ := user32.NewProc("IsIconic").Call(hwnd); iconic == 0 {
