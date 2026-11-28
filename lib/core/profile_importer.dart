@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'config_builder.dart';
 import 'models.dart';
+import 'library_limits.dart';
 import 'pptp.dart';
 import 'protocols.dart';
 import 'shared_entry.dart';
@@ -21,6 +22,29 @@ class ProfileImporter {
     String? name,
     ImportOptions options = const ImportOptions(),
   }) {
+    return _parse(input, name: name, options: options).toList();
+  }
+
+  static Future<List<VpnProfile>> parseAsync(
+    String input, {
+    String? name,
+    ImportOptions options = const ImportOptions(),
+  }) => _collect(_parse(input, name: name, options: options));
+
+  static Future<List<T>> _collect<T>(Iterable<T> entries) async {
+    final result = <T>[];
+    for (final entry in entries) {
+      result.add(entry);
+      if (result.length % 24 == 0) await Future<void>.delayed(Duration.zero);
+    }
+    return result;
+  }
+
+  static Iterable<VpnProfile> _parse(
+    String input, {
+    String? name,
+    required ImportOptions options,
+  }) sync* {
     final text = input.replaceFirst(RegExp(r'^\uFEFF'), '').trim();
     if (text.isEmpty) {
       throw const FormatException('The configuration is empty.');
@@ -31,30 +55,31 @@ class ProfileImporter {
       if (config == null) {
         throw const FormatException('This Raah share contains a subscription.');
       }
-      return [_raw(config, name: name ?? shared.name)];
+      yield _raw(config, name: name ?? shared.name);
+      return;
     }
-    if (text.length > 1024 * 1024) {
+    if (text.length > 2 * 1024 * 1024) {
       throw const FormatException(
-        'Configuration files must be 1 MB or smaller.',
+        'Configuration files must be 2 MB or smaller.',
       );
     }
     if (WireGuardImporter.looksLike(text)) {
-      return [_raw(WireGuardImporter.parse(text), name: name)];
+      yield _raw(WireGuardImporter.parse(text), name: name);
+      return;
     }
     if (RegExp(
       r'^\s*(?:(?:--)?(?:client\s*$|remote\s+|dev\s+|auth-user-pass\s*$)|<ca>|<secret>)',
       multiLine: true,
     ).hasMatch(text)) {
-      return [
-        _raw(
-          OpenVpnImporter.parse(
-            text,
-            username: options.username,
-            password: options.password,
-          ),
-          name: name,
+      yield _raw(
+        OpenVpnImporter.parse(
+          text,
+          username: options.username,
+          password: options.password,
         ),
-      ];
+        name: name,
+      );
+      return;
     }
     if (text.startsWith('{') || text.startsWith('[')) {
       final dynamic json;
@@ -64,20 +89,23 @@ class ProfileImporter {
         throw const FormatException('Invalid JSON.');
       }
       if (json is List) {
-        if (json.isEmpty || json.length > 256) {
+        if (json.isEmpty || json.length > maxLibraryProfiles) {
           throw const FormatException(
-            'Import between 1 and 256 profiles at a time.',
+            'Import between 1 and $maxLibraryProfiles profiles at a time.',
           );
         }
-        return json.map((x) => _raw(_map(x), name: name)).toList();
+        yield* json.map((x) => _raw(_map(x), name: name));
+        return;
       }
-      return [_raw(_map(json), name: name)];
+      yield _raw(_map(json), name: name);
+      return;
     }
     if (!text.contains('://')) {
       try {
         final decoded = _decode64(text);
         if (!decoded.contains('://')) throw const FormatException();
-        return parse(decoded, name: name, options: options);
+        yield* _parse(decoded, name: name, options: options);
+        return;
       } catch (_) {
         throw const FormatException(
           'Enter a supported link or JSON configuration.',
@@ -88,12 +116,12 @@ class ProfileImporter {
         .split(RegExp(r'[\r\n]+'))
         .where((x) => x.trim().isNotEmpty)
         .toList();
-    if (lines.length > 256) {
-      throw const FormatException('Import up to 256 profiles at a time.');
+    if (lines.length > maxLibraryProfiles) {
+      throw const FormatException(
+        'Import up to $maxLibraryProfiles profiles at a time.',
+      );
     }
-    return lines
-        .map((x) => _link(x.trim(), name: name, options: options))
-        .toList();
+    yield* lines.map((x) => _link(x.trim(), name: name, options: options));
   }
 
   /// Providers can mix usable profile links with informational lines and other
@@ -101,6 +129,34 @@ class ProfileImporter {
   static ({List<VpnProfile> profiles, int skipped}) parseSubscription(
     String input,
   ) {
+    return _subscriptionResult(_subscriptionEntries(input));
+  }
+
+  static Future<({List<VpnProfile> profiles, int skipped})>
+  parseSubscriptionAsync(String input) async =>
+      _subscriptionResult(await _collect(_subscriptionEntries(input)));
+
+  static ({List<VpnProfile> profiles, int skipped}) _subscriptionResult(
+    Iterable<VpnProfile?> entries,
+  ) {
+    final profiles = <VpnProfile>[];
+    var skipped = 0;
+    for (final entry in entries) {
+      if (entry == null) {
+        skipped++;
+      } else {
+        profiles.add(entry);
+      }
+    }
+    if (profiles.isEmpty) {
+      throw const FormatException(
+        'No supported server profiles were found in this subscription.',
+      );
+    }
+    return (profiles: profiles, skipped: skipped);
+  }
+
+  static Iterable<VpnProfile?> _subscriptionEntries(String input) sync* {
     var text = input.replaceFirst(RegExp(r'^\uFEFF'), '').trim();
     if (text.length > 2 * 1024 * 1024) {
       throw const FormatException('The subscription exceeds the 2 MB limit.');
@@ -113,19 +169,17 @@ class ProfileImporter {
         // The normal parser below will reject plain text without any profiles.
       }
     }
-    final profiles = <VpnProfile>[];
-    var skipped = 0;
     var entries = 0;
-    void add(VpnProfile Function() parseEntry) {
-      if (++entries > 512) {
+    VpnProfile? parseEntry(VpnProfile Function() parse) {
+      if (++entries > maxLibraryProfiles) {
         throw const FormatException(
-          'A subscription can contain up to 512 entries.',
+          'A subscription can contain up to $maxLibraryProfiles entries.',
         );
       }
       try {
-        profiles.add(parseEntry());
+        return parse();
       } on FormatException {
-        skipped++;
+        return null;
       }
     }
 
@@ -140,12 +194,12 @@ class ProfileImporter {
       }
       if (decoded is List) {
         for (final entry in decoded) {
-          add(() => _raw(_map(entry)));
+          yield parseEntry(() => _raw(_map(entry)));
         }
       }
     } else if (text.startsWith('{') || !text.contains('://')) {
       try {
-        profiles.addAll(parse(text));
+        yield* _parse(text, options: const ImportOptions());
       } on FormatException {
         // Report a fixed message without provider response content.
       }
@@ -158,15 +212,9 @@ class ProfileImporter {
             line.startsWith('//')) {
           continue;
         }
-        add(() => _link(line, options: const ImportOptions()));
+        yield parseEntry(() => _link(line, options: const ImportOptions()));
       }
     }
-    if (profiles.isEmpty) {
-      throw const FormatException(
-        'No supported server profiles were found in this subscription.',
-      );
-    }
-    return (profiles: profiles, skipped: skipped);
   }
 
   /// Structural validation for the JSON editor. The pinned native core performs
@@ -423,7 +471,9 @@ class ProfileImporter {
           uri.authority.isNotEmpty ||
           uri.path.isNotEmpty ||
           uri.hasQuery) {
-        throw const FormatException('Use tor:// with an optional profile name.');
+        throw const FormatException(
+          'Use tor:// with an optional profile name.',
+        );
       }
       return _raw({
         'type': 'tor',
@@ -832,7 +882,9 @@ class ProfileImporter {
           if (type == 'softether') 'hub',
         });
         final colon = uri.userInfo.indexOf(':');
-        final user = colon < 0 ? uri.userInfo : uri.userInfo.substring(0, colon);
+        final user = colon < 0
+            ? uri.userInfo
+            : uri.userInfo.substring(0, colon);
         outbound['username'] = user.isEmpty
             ? options.username
             : Uri.decodeComponent(user);
@@ -1268,7 +1320,9 @@ class ProfileImporter {
       }
       return;
     }
-    if (!{'ikev2', 'l2tp', 'sstp', 'softether', 'masque'}.contains(type)) return;
+    if (!{'ikev2', 'l2tp', 'sstp', 'softether', 'masque'}.contains(type)) {
+      return;
+    }
     final server = node['server'];
     if (server is! String || server.isEmpty || RegExp(r'\s').hasMatch(server)) {
       throw FormatException('$type requires a valid server address.');
@@ -1296,7 +1350,9 @@ class ProfileImporter {
       return;
     }
     if (type == 'l2tp') {
-      if (!hasString('psk') || !hasString('username') || !hasString('password')) {
+      if (!hasString('psk') ||
+          !hasString('username') ||
+          !hasString('password')) {
         throw const FormatException(
           'L2TP/IPsec requires a pre-shared key, username, and password.',
         );

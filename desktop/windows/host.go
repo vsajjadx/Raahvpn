@@ -58,6 +58,7 @@ type desktopHost struct {
 	index                []byte
 	pick                 func() (*string, error)
 	pickQR               func() (*string, error)
+	pickImportFile       func(bool) (*string, error)
 	pickShareDestination func(string) (*string, error)
 	openTimeZoneSettings func() error
 	client               *http.Client
@@ -226,6 +227,14 @@ func (h *desktopHost) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeEnvelope(w, http.StatusOK, image, "", "")
+		return
+	}
+	if request.Method == "pickProfileFile" {
+		h.pickProfileFile(w, request.Args)
+		return
+	}
+	if request.Method == "saveProfileBackup" {
+		h.saveProfileBackup(ctx, w, request.Args)
 		return
 	}
 	if request.Method == "saveSharedEntry" {

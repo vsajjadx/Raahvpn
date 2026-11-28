@@ -37,21 +37,21 @@ func (h *desktopHost) saveSharedEntry(ctx context.Context, w http.ResponseWriter
 		writeEnvelope(w, http.StatusOK, false, "", "")
 		return
 	}
-	if !filepath.IsAbs(*destination) || writeShareFile(*destination, request.Contents) != nil {
+	if !filepath.IsAbs(*destination) || writeShareFile(*destination, []byte(request.Contents)) != nil {
 		writeEnvelope(w, http.StatusOK, nil, "SAVE_FAILED", "The share file could not be saved.")
 		return
 	}
 	writeEnvelope(w, http.StatusOK, true, "", "")
 }
 
-func writeShareFile(destination, contents string) error {
+func writeShareFile(destination string, contents []byte) error {
 	// Finish writing before replacing an existing file that the user selected.
 	file, err := os.CreateTemp(filepath.Dir(destination), ".raah-share-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(file.Name())
-	_, err = file.WriteString(contents)
+	_, err = file.Write(contents)
 	closeErr := file.Close()
 	if err != nil {
 		return err

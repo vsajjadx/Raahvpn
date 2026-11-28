@@ -10,7 +10,7 @@ import '../core/host_environment.dart';
 import '../core/models.dart';
 import '../core/protocols.dart';
 import 'widgets.dart';
-import 'protection.dart';
+import 'profile_storage.dart';
 import 'server_location.dart';
 
 void _toast(BuildContext context, String text, {bool error = false}) {
@@ -1016,26 +1016,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ],
           const SizedBox(height: 20),
-          ProtectionPanel(vpn: widget.vpn),
-          const SizedBox(height: 20),
-          Panel(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const SectionTitle(
-                  'Profile storage',
-                  icon: Icons.lock_outline_rounded,
-                ),
-                SizedBox(height: 14),
-                Text(
-                  widget.vpn.preview
-                      ? 'This preview keeps profiles in memory until you close the page. Exported profiles contain credentials.'
-                      : 'The app stores profiles using secure system storage. Exported profiles contain credentials.',
-                  style: TextStyle(color: muted, fontSize: 12, height: 1.9),
-                ),
-              ],
-            ),
-          ),
+          ProfileStoragePanel(vpn: widget.vpn),
         ],
       );
     },

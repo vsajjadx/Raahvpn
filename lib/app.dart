@@ -1,17 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'core/controller.dart';
 import 'core/models.dart';
+import 'core/profile_backup.dart';
+import 'core/profile_files.dart';
 import 'core/profile_importer.dart';
 import 'core/qr_import.dart';
 import 'core/shared_entry.dart';
 import 'ui/details.dart';
+import 'ui/profile_storage.dart';
+import 'ui/library_page_controls.dart';
 import 'ui/share_entry.dart';
 import 'ui/subscriptions.dart';
 import 'ui/latency_badge.dart';
@@ -28,7 +31,7 @@ bool _hasQrImagePicker(VpnController vpn) =>
 
 enum _QrSource { camera, image }
 
-enum _HomeAddAction { profile, subscription }
+enum _HomeAddAction { profile, subscription, file }
 
 class RaahApp extends StatelessWidget {
   const RaahApp({super.key, this.controller});
@@ -103,6 +106,9 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
   Timer? timer;
   int page = 0;
   String query = '';
+  int _serverPage = 0;
+  late final VoidCallback _stopListeningForFiles;
+  bool _readingFiles = false;
   bool _readingQr = false;
   Future<String?>? _publicIp;
   static const labels = [
@@ -126,7 +132,11 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
   bool get connected => vpn.status.isConnected;
   bool get locked => vpn.busy || connected;
   bool get canImport =>
-      vpn.ready && vpn.bootError == null && !vpn.busy && !_readingQr;
+      vpn.ready &&
+      vpn.bootError == null &&
+      !vpn.busy &&
+      !_readingQr &&
+      !_readingFiles;
   String? get routingWarning {
     final profile = vpn.connectionProfile;
     return profile == null ? null : ProfileImporter.routingWarning(profile);
@@ -141,6 +151,15 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     vpn.setProbeForeground(true);
     _updatePublicIp();
     unawaited(vpn.initialize());
+    _stopListeningForFiles = listenForProfileFiles(
+      accepting: () =>
+          mounted &&
+          page == 0 &&
+          canImport &&
+          ModalRoute.isCurrentOf(context) == true,
+      onFile: _handleFiles,
+      onError: toast,
+    );
     timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && connected) setState(() {});
     });
@@ -184,6 +203,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
   @override
   void dispose() {
     timer?.cancel();
+    _stopListeningForFiles();
     WidgetsBinding.instance.removeObserver(this);
     vpn.setProbeForeground(false);
     vpn.removeListener(changed);
@@ -455,6 +475,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     onSelected: (action) => switch (action) {
       _HomeAddAction.profile => importDialog(),
       _HomeAddAction.subscription => addSubscriptionFromHome(),
+      _HomeAddAction.file => _chooseFiles(),
     },
     itemBuilder: (_) => [
       const PopupMenuItem(
@@ -466,8 +487,69 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
         enabled: !vpn.preview,
         child: const Text('Add subscription'),
       ),
+      const PopupMenuItem(
+        value: _HomeAddAction.file,
+        child: Text('Import files'),
+      ),
     ],
   );
+
+  Future<void> _chooseFiles() async {
+    if (!canImport) return;
+    try {
+      final files = await chooseProfileFiles();
+      if (mounted && files != null && canImport) await _handleFiles(files);
+    } on FormatException catch (error) {
+      if (mounted) toast(error.message.toString());
+    } catch (_) {
+      if (mounted) toast('Could not open the selected files.');
+    }
+  }
+
+  Future<void> _handleFiles(List<ProfileFileReader> files) async {
+    if (!canImport || files.isEmpty) return;
+    setState(() => _readingFiles = true);
+    String? needsCredentials;
+    try {
+      if (files.length == 1) {
+        final file = await files.single();
+        if (!mounted) return;
+        if (isBackupFile(file.name, file.bytes)) {
+          final result = await vpn.restoreBackup(file.bytes);
+          if (mounted) toast(backupImportMessage(result));
+        } else {
+          final text = profileFileText(file);
+          try {
+            final count = await vpn.importProfiles(text);
+            if (mounted) toast('Imported $count profile(s).');
+          } on FormatException catch (error) {
+            if (error is! OpenVpnCredentialsRequired &&
+                !text.trim().startsWith('ssh://')) {
+              rethrow;
+            }
+            needsCredentials = text;
+          }
+        }
+      } else {
+        if (files.length >= 24) toast('Importing ${files.length} files…');
+        final result = await vpn.importFileBatch(files);
+        if (mounted) {
+          toast(
+            'Imported ${result.profiles} profile(s) and ${result.subscriptions} subscription(s). Skipped ${result.skipped} file(s).',
+          );
+        }
+      }
+    } on FormatException catch (error) {
+      if (mounted) toast(error.message.toString());
+    } catch (_) {
+      if (mounted) toast('Could not import the selected files.');
+    } finally {
+      if (mounted) setState(() => _readingFiles = false);
+    }
+    if (mounted && needsCredentials != null) {
+      await importDialog(initialText: needsCredentials);
+    }
+  }
 
   Widget windowsMenu() => PopupMenuButton<int>(
     tooltip: 'Menu',
@@ -497,58 +579,74 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
       context: context,
       builder: (context) => AnimatedBuilder(
         animation: vpn,
-        builder: (context, _) => SimpleDialog(
-          title: Row(
+        builder: (context, _) {
+          final profiles = vpn.profiles;
+          final chosen = vpn.selectedProfile?.id;
+          final maxHeight = MediaQuery.sizeOf(context).height * 0.45;
+          return SimpleDialog(
+            title: Row(
+              children: [
+                const Expanded(child: Text('Choose server')),
+                IconButton(
+                  tooltip: 'Test all',
+                  onPressed: vpn.testingAllLatency
+                      ? null
+                      : () => unawaited(vpn.testAllLatencies()),
+                  icon: const Icon(Icons.speed_rounded),
+                ),
+              ],
+            ),
+            insetPadding: const EdgeInsets.all(12),
             children: [
-              const Expanded(child: Text('Choose server')),
-              IconButton(
-                tooltip: 'Test all',
-                onPressed: vpn.testingAllLatency
-                    ? null
-                    : () => unawaited(vpn.testAllLatencies()),
-                icon: const Icon(Icons.speed_rounded),
+              SizedBox(
+                width: 420,
+                height: (profiles.length * 50.0).clamp(0.0, maxHeight),
+                child: ListView.builder(
+                  padding: EdgeInsets.zero,
+                  itemCount: profiles.length,
+                  itemBuilder: (context, index) {
+                    final profile = profiles[index];
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 2,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: TextButton.icon(
+                              onPressed: () =>
+                                  Navigator.pop(context, profile.id),
+                              icon: Icon(
+                                profile.id == chosen
+                                    ? Icons.check_rounded
+                                    : Icons.dns_outlined,
+                                size: 18,
+                              ),
+                              label: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  profile.name,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ),
+                          ),
+                          LatencyBadge(
+                            result: vpn.profileLatency(profile.id),
+                            onTest: () =>
+                                unawaited(vpn.testProfileLatency(profile.id)),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
               ),
             ],
-          ),
-          insetPadding: const EdgeInsets.all(12),
-          children: [
-            for (final profile in vpn.profiles)
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 2,
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: TextButton.icon(
-                        onPressed: () => Navigator.pop(context, profile.id),
-                        icon: Icon(
-                          profile.id == vpn.selectedProfile?.id
-                              ? Icons.check_rounded
-                              : Icons.dns_outlined,
-                          size: 18,
-                        ),
-                        label: Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            profile.name,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ),
-                    ),
-                    LatencyBadge(
-                      result: vpn.profileLatency(profile.id),
-                      onTest: () =>
-                          unawaited(vpn.testProfileLatency(profile.id)),
-                    ),
-                  ],
-                ),
-              ),
-          ],
-        ),
+          );
+        },
       ),
     );
     if (mounted && selected != null && !vpn.busy) {
@@ -962,80 +1060,98 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
       ],
     ),
   );
-  Widget profilesPage() => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      heading(
-        'Servers',
-        'Import and manage your connection profiles.',
-        action: Wrap(
-          spacing: 10,
-          runSpacing: 10,
-          children: [
-            OutlinedButton.icon(
-              onPressed: () => navigate(6),
-              icon: const Icon(Icons.rss_feed_rounded, size: 18),
-              label: const Text('Manage subscriptions'),
-            ),
-            OutlinedButton.icon(
-              onPressed:
-                  vpn.testingAllLatency ||
-                      vpn.testingFastestServer ||
-                      vpn.status.isBusy
-                  ? null
-                  : () => unawaited(vpn.testAllLatencies()),
-              icon: const Icon(Icons.speed_rounded, size: 18),
-              label: Text(vpn.testingAllLatency ? 'Testing…' : 'Test all'),
-            ),
-            fastestServerActions(),
-            FilledButton.icon(
-              onPressed: canImport ? importDialog : null,
-              icon: const Icon(Icons.add_rounded, size: 18),
-              label: const Text('Add profile'),
-            ),
-          ],
-        ),
-      ),
-      TextField(
-        onChanged: (v) => setState(() => query = v.toLowerCase()),
-        decoration: const InputDecoration(
-          hintText: 'Search name, address or protocol…',
-          prefixIcon: Icon(Icons.search_rounded),
-        ),
-      ),
-      const SizedBox(height: 20),
-      Panel(
-        child: vpn.profiles.isEmpty
-            ? empty()
-            : Column(
-                children: [
-                  for (final p in vpn.profiles.where(
-                    (p) => '${p.name} ${p.server} ${p.protocol}'
-                        .toLowerCase()
-                        .contains(query),
-                  ))
-                    profileRow(p, actions: true),
-                  if (!vpn.profiles.any(
-                    (p) => '${p.name} ${p.server} ${p.protocol}'
-                        .toLowerCase()
-                        .contains(query),
-                  ))
-                    const Padding(
-                      padding: EdgeInsets.all(30),
-                      child: Text('No matching profiles.'),
-                    ),
-                ],
+  Widget profilesPage() {
+    final profiles = vpn.profiles;
+    final filtered = query.isEmpty
+        ? profiles
+        : profiles
+              .where(
+                (p) => '${p.name} ${p.server} ${p.protocol}'
+                    .toLowerCase()
+                    .contains(query),
+              )
+              .toList();
+    const pageSize = 32;
+    final pages = (filtered.length / pageSize).ceil();
+    final current = pages == 0 ? 0 : _serverPage.clamp(0, pages - 1);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        heading(
+          'Servers',
+          'Import and manage your connection profiles.',
+          action: Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => navigate(6),
+                icon: const Icon(Icons.rss_feed_rounded, size: 18),
+                label: const Text('Manage subscriptions'),
               ),
-      ),
-      const SizedBox(height: 18),
-      Notice(
-        icon: Icons.key_outlined,
-        text: vpn.preview
-            ? 'Profiles in the browser preview last only for this session.'
-            : 'Profiles are stored securely on this device.',
-      ),
-    ],
-  );
+              OutlinedButton.icon(
+                onPressed:
+                    vpn.testingAllLatency ||
+                        vpn.testingFastestServer ||
+                        vpn.status.isBusy
+                    ? null
+                    : () => unawaited(vpn.testAllLatencies()),
+                icon: const Icon(Icons.speed_rounded, size: 18),
+                label: Text(vpn.testingAllLatency ? 'Testing…' : 'Test all'),
+              ),
+              fastestServerActions(),
+              FilledButton.icon(
+                onPressed: canImport ? importDialog : null,
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: const Text('Add profile'),
+              ),
+            ],
+          ),
+        ),
+        TextField(
+          onChanged: (value) => setState(() {
+            query = value.toLowerCase();
+            _serverPage = 0;
+          }),
+          decoration: const InputDecoration(
+            hintText: 'Search name, address or protocol…',
+            prefixIcon: Icon(Icons.search_rounded),
+          ),
+        ),
+        const SizedBox(height: 20),
+        Panel(
+          child: profiles.isEmpty
+              ? empty()
+              : Column(
+                  children: [
+                    if (pages > 1)
+                      LibraryPageControls(
+                        page: current,
+                        count: pages,
+                        onChanged: (page) => setState(() => _serverPage = page),
+                      ),
+                    for (final profile
+                        in filtered.skip(current * pageSize).take(pageSize))
+                      profileRow(profile, actions: true),
+                    if (filtered.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.all(30),
+                        child: Text('No matching profiles.'),
+                      ),
+                  ],
+                ),
+        ),
+        const SizedBox(height: 18),
+        Notice(
+          icon: Icons.key_outlined,
+          text: vpn.preview
+              ? 'Profiles in the browser preview last only for this session.'
+              : 'Profiles are stored securely on this device.',
+        ),
+      ],
+    );
+  }
+
   Widget profileRow(VpnProfile p, {bool actions = false}) {
     final selected = p.id == vpn.selectedProfile?.id;
     return Container(
@@ -1320,31 +1436,26 @@ class _ImportDialogState extends State<ImportDialog> {
   }
 
   Future<void> pick() async {
+    setState(() => busy = true);
     try {
-      final result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['json', 'txt', 'conf', 'ovpn'],
-        withData: true,
-      );
-      if (result == null) return;
-      final bytes = result.files.single.bytes;
-      if (bytes == null || bytes.length > SharedEntry.maxFileBytes) {
-        throw const FormatException();
+      final file = await chooseProfileFile();
+      if (!mounted || file == null) return;
+      if (isBackupFile(file.name, file.bytes)) {
+        await widget.vpn.restoreBackup(file.bytes);
+        if (mounted) Navigator.pop(context, true);
+        return;
       }
-      if (!mounted) return;
-      input.text = utf8.decode(bytes);
+      input.text = profileFileText(file);
       if (name.text.isEmpty && SharedEntry.tryParse(input.text) == null) {
-        name.text = result.files.single.name.replaceAll(
-          RegExp(r'\.(json|txt|conf|ovpn)$', caseSensitive: false),
-          '',
-        );
+        name.text = file.name.replaceFirst(RegExp(r'\.[^.]+$'), '');
       }
+      setState(() => error = null);
+    } on FormatException catch (e) {
+      if (mounted) setState(() => error = e.message);
     } catch (_) {
-      if (mounted) {
-        setState(
-          () => error = 'Could not read this file. Choose a UTF-8 text file of up to 1 MB.',
-        );
-      }
+      if (mounted) setState(() => error = 'Could not read this file.');
+    } finally {
+      if (mounted) setState(() => busy = false);
     }
   }
 

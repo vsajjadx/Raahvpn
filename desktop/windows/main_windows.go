@@ -102,6 +102,9 @@ func main() {
 	}
 	host.pickQR = func() (*string, error) { return pickQRImage(ownerWindow.Load()) }
 	host.openTimeZoneSettings = openTimeZoneSettings
+	host.pickImportFile = func(backupOnly bool) (*string, error) {
+		return pickProfileFile(ownerWindow.Load(), backupOnly)
+	}
 	host.pickShareDestination = func(name string) (*string, error) {
 		return pickShareDestination(ownerWindow.Load(), name)
 	}

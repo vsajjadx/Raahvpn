@@ -103,7 +103,17 @@ func pickFile(owner uintptr, titleText, filterText string) (*string, error) {
 	return fileDialog(owner, titleText, filterText, "")
 }
 
+func pickProfileFile(owner uintptr, backupOnly bool) (*string, error) {
+	if backupOnly {
+		return pickFile(owner, "Import Raah backup", "ZIP files (*.zip)\x00*.zip\x00\x00")
+	}
+	return pickFile(owner, "Import backup or configuration", "Profiles and backups\x00*.zip;*.json;*.conf;*.ovpn;*.wg;*.txt;*.uri;*.vpn\x00All files (*.*)\x00*.*\x00\x00")
+}
+
 func pickShareDestination(owner uintptr, fileName string) (*string, error) {
+	if fileName == backupFileName {
+		return fileDialog(owner, "Export Raah backup", "ZIP files (*.zip)\x00*.zip\x00\x00", fileName)
+	}
 	return fileDialog(owner, "Save Raah share file", "JSON files (*.json)\x00*.json\x00\x00", fileName)
 }
 
@@ -130,7 +140,7 @@ func fileDialog(owner uintptr, titleText, filterText, fileName string) (*string,
 		copy(file, utf16.Encode([]rune(fileName)))
 		function = "GetSaveFileNameW"
 		options.Flags = 0x00080000 | 0x00000800 | 0x00000008 | 0x00000002 // Explorer, path exists, don't change CWD, confirm overwrite
-		options.DefaultExtension, _ = windows.UTF16PtrFromString("json")
+		options.DefaultExtension, _ = windows.UTF16PtrFromString(strings.TrimPrefix(filepath.Ext(fileName), "."))
 	}
 	options.Size = uint32(unsafe.Sizeof(options))
 	result, _, _ := comdlg32.NewProc(function).Call(uintptr(unsafe.Pointer(&options)))

@@ -4,11 +4,16 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.DragAndDropPermissions
+import android.view.DragEvent
 import com.google.zxing.DecodeHintType
 import com.google.zxing.client.android.Intents
 import com.journeyapps.barcodescanner.CaptureActivity
@@ -17,6 +22,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.nekohasekai.libbox.Libbox
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
@@ -24,11 +30,20 @@ class MainActivity : FlutterActivity() {
         private const val VPN_PERMISSION = 4107
         private const val NOTIFICATION_PERMISSION = 4108
         private const val QR_CAPTURE = 4109
+        private const val MAX_DROPPED_FILES = 5000
+        private const val PROFILE_FILE_CHANNEL = "dev.raah.vpn/profile_files"
+        private const val PROFILE_DROP_CHANNEL = "dev.raah.vpn/profile_file_drop"
+        private const val MAX_PROFILE_FILE_BYTES = 8 * 1024 * 1024 + 2048
         private const val QR_CHANNEL = "dev.raah.vpn/qr_import"
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+    private val fileWorker = Executors.newSingleThreadExecutor()
+    private data class DropBatch(val id: Int, val files: List<Uri>, val permission: DragAndDropPermissions?)
+    private var dropBatch: DropBatch? = null
+    private var nextDropId = 0
+    private var profileDropSink: EventChannel.EventSink? = null
     private var eventSink: EventChannel.EventSink? = null
     private var connectResult: MethodChannel.Result? = null
     private var qrCaptureResult: MethodChannel.Result? = null
@@ -43,11 +58,101 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.decorView.setOnDragListener { _, event ->
+            when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> profileDropSink != null
+                DragEvent.ACTION_DROP -> receiveProfileDrop(event)
+                else -> true
+            }
+        }
+    }
+
+    private fun receiveProfileDrop(event: DragEvent): Boolean {
+        val sink = profileDropSink ?: return false
+        val clip = event.clipData ?: return false
+        if (dropBatch != null) return false
+        if (clip.itemCount !in 1..MAX_DROPPED_FILES) {
+            sink.success(mapOf("error" to "Drop up to $MAX_DROPPED_FILES files at a time."))
+            return true
+        }
+        val files = (0 until clip.itemCount).mapNotNull { index ->
+            clip.getItemAt(index).uri?.takeIf { it.scheme == "content" }
+        }
+        if (files.isEmpty()) return false
+        val id = ++nextDropId
+        dropBatch = DropBatch(id, files, requestDragAndDropPermissions(event))
+        sink.success(mapOf("id" to id, "count" to files.size))
+        return true
+    }
+
+    private fun releaseProfileDrop() {
+        dropBatch?.permission?.release()
+        dropBatch = null
+    }
+
+    private fun readDroppedFile(uri: Uri, result: MethodChannel.Result) {
+        fileWorker.execute {
+            val payload = runCatching {
+                val name = runCatching {
+                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+                }.getOrNull() ?: "configuration"
+                val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                    val data = ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        require(data.size() + count <= MAX_PROFILE_FILE_BYTES)
+                        data.write(buffer, 0, count)
+                    }
+                    data.toByteArray()
+                } ?: error("Missing file")
+                mapOf("name" to name, "bytes" to bytes)
+            }.getOrNull()
+            main.post {
+                if (payload != null) result.success(payload)
+                else result.error("FILE_UNREADABLE", "The dropped file could not be read.", null)
+            }
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, QR_CHANNEL)
             .setMethodCallHandler { call, result ->
                 if (call.method == "scan") scanQrCode(result) else result.notImplemented()
+            }
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, PROFILE_DROP_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    profileDropSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    profileDropSink = null
+                    releaseProfileDrop()
+                }
+            })
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PROFILE_FILE_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                val id = call.argument<Int>("id")
+                val batch = dropBatch?.takeIf { it.id == id }
+                when (call.method) {
+                    "read" -> {
+                        val index = call.argument<Int>("index")
+                        val uri = index?.let { batch?.files?.getOrNull(it) }
+                        if (uri != null) readDroppedFile(uri, result)
+                        else result.error("FILE_UNAVAILABLE", "The dropped file is unavailable.", null)
+                    }
+                    "release" -> {
+                        if (batch != null) releaseProfileDrop()
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
             }
         VpnRuntime.initialize(applicationContext)
         VpnRuntime.addListener(listener)
@@ -306,11 +411,16 @@ class MainActivity : FlutterActivity() {
         qrCaptureResult?.success(null)
         qrCaptureResult = null
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, QR_CHANNEL).setMethodCallHandler(null)
+        profileDropSink = null
+        releaseProfileDrop()
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PROFILE_FILE_CHANNEL).setMethodCallHandler(null)
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, PROFILE_DROP_CHANNEL).setStreamHandler(null)
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun onDestroy() {
         worker.shutdown()
+        fileWorker.shutdown()
         super.onDestroy()
     }
 }

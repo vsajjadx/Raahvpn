@@ -9,7 +9,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'config_builder.dart';
 import 'iran_routing.dart';
 import 'latency.dart';
+import 'library_limits.dart';
 import 'models.dart';
+import 'profile_backup.dart';
+import 'profile_files.dart';
 import 'profile_importer.dart';
 import 'runtime.dart';
 import 'host_environment.dart';
@@ -88,7 +91,7 @@ class VpnController extends ChangeNotifier {
   LatencyResult? profileLatency(String id) {
     final entry = _profileLatency[id];
     if (entry == null) return null;
-    return _profiles.any((p) => identical(p, entry.$1)) ? entry.$2 : null;
+    return identical(_profilesById[id], entry.$1) ? entry.$2 : null;
   }
 
   Future<LatencyResult> _measure(Map<String, dynamic> args) async {
@@ -106,7 +109,7 @@ class VpnController extends ChangeNotifier {
   }
 
   Future<void> testProfileLatency(String id) async {
-    final profile = _profiles.where((p) => p.id == id).firstOrNull;
+    final profile = _profilesById[id];
     if (profile != null) await _testIsolatedLatency(profile);
   }
 
@@ -119,7 +122,7 @@ class VpnController extends ChangeNotifier {
       if (_disposed ||
           _status.isBusy ||
           shouldContinue?.call() == false ||
-          !_profiles.any((p) => identical(p, profile))) {
+          !identical(_profilesById[profile.id], profile)) {
         return null;
       }
       final pending = _pendingLatency[id];
@@ -155,7 +158,7 @@ class VpnController extends ChangeNotifier {
     _pendingLatency.remove(id);
     completion.complete(result);
     if (_disposed) return null;
-    if (_profiles.any((p) => identical(p, profile))) {
+    if (identical(_profilesById[profile.id], profile)) {
       _profileLatency[id] = (profile, result);
     }
     _notify();
@@ -332,7 +335,7 @@ class VpnController extends ChangeNotifier {
       for (final profile in candidates) {
         final result = results[profile];
         if (result?.successful != true ||
-            !_profiles.any((p) => identical(p, profile))) {
+            !identical(_profilesById[profile.id], profile)) {
           continue;
         }
         final delay = result!.milliseconds!;
@@ -532,7 +535,7 @@ class VpnController extends ChangeNotifier {
       _discardMeasuredDelay(failed);
       for (final candidate in candidates) {
         if (!canSwitch() || busy) return;
-        if (!_profiles.any((profile) => identical(profile, candidate))) {
+        if (!identical(_profilesById[candidate.id], candidate)) {
           continue;
         }
         try {
@@ -701,7 +704,17 @@ class VpnController extends ChangeNotifier {
   final FlutterSecureStorage _secureStorage;
   StreamSubscription<VpnStatus>? _subscription;
   SharedPreferences? _preferences;
-  List<VpnProfile> _profiles = [];
+  List<VpnProfile> _profileList = [];
+  Map<String, VpnProfile> _profilesById = {};
+  List<VpnProfile> get _profiles => _profileList;
+  set _profiles(List<VpnProfile> values) {
+    _profileList = values;
+    _profilesById = {for (final profile in values) profile.id: profile};
+    _profileLatency.removeWhere(
+      (id, entry) => !identical(_profilesById[id], entry.$1),
+    );
+  }
+
   VpnProfile? _runningProfile;
   VpnSettings _settings = const VpnSettings();
   IranRouting? _iranRouting;
@@ -722,8 +735,7 @@ class VpnController extends ChangeNotifier {
   String? _bootError;
 
   List<VpnProfile> get profiles => List.unmodifiable(_profiles);
-  VpnProfile? get selectedProfile =>
-      _profiles.where((p) => p.id == _selectedId).firstOrNull;
+  VpnProfile? get selectedProfile => _profilesById[_selectedId];
   VpnProfile? get connectionProfile => _status.isConnected
       ? _runningProfile ?? selectedProfile
       : selectedProfile;
@@ -735,7 +747,9 @@ class VpnController extends ChangeNotifier {
   EngineCapabilities get capabilities => _capabilities;
   List<LogEntry> get logs => List.unmodifiable(_logs.reversed);
   bool get ready => _ready;
-  bool get busy => _busy || _status.isBusy || _subscriptionsBusy;
+  bool _editingVault = false;
+  bool get busy =>
+      _busy || _status.isBusy || _subscriptionsBusy || _editingVault;
   bool get preview => kIsWeb && !isDesktopHost;
   bool get desktopHost => isDesktopHost;
   List<VpnSubscription> get subscriptions => List.unmodifiable(_subscriptions);
@@ -837,75 +851,278 @@ class VpnController extends ChangeNotifier {
     _notify();
   }
 
+  Future<Uint8List> exportBackup() {
+    _assertEditable(allowConnected: true);
+    return ProfileBackup(_profiles, _subscriptions).encodeAsync();
+  }
+
+  Future<({int profiles, int subscriptions})> restoreBackup(
+    Uint8List bytes,
+  ) async {
+    _assertEditable(allowConnected: true);
+    var added = (profiles: 0, subscriptions: 0);
+    await _editVault(() async {
+      final decoded = await ProfileBackup.decodeAsync(bytes);
+      if (_disposed) return;
+      final backup = decoded.mergeInto(
+        ProfileBackup(_profiles, _subscriptions),
+      );
+      added = (
+        profiles: backup.profiles.length - _profiles.length,
+        subscriptions: backup.subscriptions.length - _subscriptions.length,
+      );
+      await _storeImportedLibrary(backup);
+      _log(
+        'Backup imported. Added ${added.profiles} profile(s) and ${added.subscriptions} subscription(s).',
+      );
+    });
+    return added;
+  }
+
+  Future<void> _storeImportedLibrary(ProfileBackup library) async {
+    await _saveVault(library.profiles, library.subscriptions);
+    _profiles = library.profiles;
+    _subscriptions = library.subscriptions;
+    if (_selectedId == null && _profiles.isNotEmpty) {
+      _selectedId = _profiles.first.id;
+      try {
+        await _saveSetting('raah.selected.v1', _selectedId!);
+      } catch (_) {
+        _log(
+          'Could not save the selected profile preference.',
+          level: 'warning',
+        );
+      }
+      await _saveQuickSettingsProfile();
+    }
+  }
+
+  Future<void> _editVault(Future<void> Function() edit) async {
+    _editingVault = true;
+    _notify();
+    try {
+      await edit();
+    } finally {
+      _editingVault = false;
+      _notify();
+    }
+  }
+
   Future<int> importProfiles(
     String text, {
     String? name,
     ImportOptions options = const ImportOptions(),
   }) async {
     _assertEditable(allowConnected: true);
+    final subscription = _subscriptionInput(text, name: name);
+    if (subscription != null) {
+      await addSubscription(name: subscription.name, url: subscription.url);
+      return _subscriptions.last.profileIds.length;
+    }
+    final urls = _subscriptionList(text);
+    if (urls != null) {
+      final result = await importFileBatch([
+        () async => (name: 'subscriptions.txt', bytes: utf8.encode(text)),
+      ]);
+      if (result.subscriptions == 0 && result.skipped > 0) {
+        throw const FormatException(
+          'Could not import the listed subscriptions.',
+        );
+      }
+      return result.profiles;
+    }
+    var imported = 0;
+    await _editVault(() async {
+      final profiles = await ProfileImporter.parseAsync(
+        text,
+        name: name,
+        options: options,
+      );
+      await _appendProfiles(profiles);
+      imported = profiles.length;
+    });
+    return imported;
+  }
+
+  ({String name, String url})? _subscriptionInput(String text, {String? name}) {
     final shared = SharedEntry.tryParse(text);
+    final label = name?.trim();
     if (shared case SharedEntry(
       name: final sharedName,
       subscriptionUrl: final String url,
     )) {
-      final label = name?.trim().isNotEmpty == true ? name!.trim() : sharedName;
-      await addSubscription(name: label, url: url);
-      return _subscriptions.last.profileIds.length;
+      return (name: label?.isNotEmpty == true ? label! : sharedName, url: url);
     }
     final uri = Uri.tryParse(text.trim());
-    // A URL with a subscription path/query is not an HTTPS proxy endpoint.
-    if (uri != null &&
-        uri.scheme == 'https' &&
-        uri.userInfo.isEmpty &&
-        !RegExp(r'\s').hasMatch(text.trim()) &&
-        ((uri.path.isNotEmpty && uri.path != '/') ||
+    // A subscription URL is distinct from an explicit HTTPS proxy endpoint.
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.userInfo.isNotEmpty ||
+        RegExp(r'\s').hasMatch(text.trim()) ||
+        !((uri.path.isNotEmpty && uri.path != '/') ||
             uri.queryParameters.keys.any((key) => key != 'sni') ||
             (!uri.hasPort && uri.query.isEmpty))) {
-      final url = validateSubscriptionUrl(text.trim()).toString();
-      final label = name?.trim().isNotEmpty == true
-          ? name!.trim()
-          : subscriptionDisplayName(uri);
-      await addSubscription(name: label, url: url);
-      return _subscriptions.last.profileIds.length;
+      return null;
     }
-    final imported = ProfileImporter.parse(text, name: name, options: options);
+    return (
+      name: label?.isNotEmpty == true ? label! : subscriptionDisplayName(uri),
+      url: validateSubscriptionUrl(text.trim()).toString(),
+    );
+  }
+
+  List<({String name, String url})>? _subscriptionList(String text) {
+    if (!text.trimLeft().startsWith('https://') || !text.contains('\n')) {
+      return null;
+    }
+    final subscriptions = <({String name, String url})>[];
+    for (final line in const LineSplitter().convert(text)) {
+      final value = line.trim();
+      if (value.isEmpty || value.startsWith('#')) continue;
+      final subscription = _subscriptionInput(value);
+      if (subscription == null) return null;
+      subscriptions.add(subscription);
+      if (subscriptions.length > maxLibrarySubscriptions) {
+        throw const FormatException(
+          'Import up to $maxLibrarySubscriptions subscriptions at a time.',
+        );
+      }
+    }
+    return subscriptions.length > 1 ? subscriptions : null;
+  }
+
+  Future<({int profiles, int subscriptions, int skipped})> importFileBatch(
+    List<ProfileFileReader> files,
+  ) async {
+    _assertEditable(allowConnected: true);
+    if (files.length > maxImportFiles) {
+      throw const FormatException(
+        'Import up to $maxImportFiles files at a time.',
+      );
+    }
+    var result = (profiles: 0, subscriptions: 0, skipped: 0);
+    await _editVault(() async {
+      var library = ProfileBackup([..._profiles], [..._subscriptions]);
+      final knownUrls = {
+        for (final entry in library.subscriptions)
+          validateSubscriptionUrl(entry.url).toString(),
+      };
+      var skipped = 0;
+      var changed = false;
+      for (final (index, read) in files.indexed) {
+        if (index % 16 == 0) await Future<void>.delayed(Duration.zero);
+        if (_disposed) return;
+        try {
+          final file = await read();
+          if (isBackupFile(file.name, file.bytes)) {
+            final backup = await ProfileBackup.decodeAsync(file.bytes);
+            library = backup.mergeInto(library);
+            changed = true;
+            knownUrls.addAll(
+              library.subscriptions.map(
+                (s) => validateSubscriptionUrl(s.url).toString(),
+              ),
+            );
+            continue;
+          }
+          final text = profileFileText(file);
+          final subscription = _subscriptionInput(text);
+          final subscriptions = subscription != null
+              ? [subscription]
+              : _subscriptionList(text);
+          if (subscriptions == null) {
+            final profiles = await ProfileImporter.parseAsync(text);
+            if (library.profiles.length + profiles.length >
+                maxLibraryProfiles) {
+              skipped++;
+              continue;
+            }
+            library.profiles.addAll(profiles);
+            changed = true;
+          } else {
+            for (final subscription in subscriptions) {
+              if (_disposed) return;
+              try {
+                _validateSubscription(subscription.name, subscription.url);
+                final url = validateSubscriptionUrl(subscription.url)
+                    .toString();
+                if (knownUrls.contains(url)) continue;
+                if (library.subscriptions.length >= maxLibrarySubscriptions) {
+                  skipped++;
+                  continue;
+                }
+                final response = await _subscriptionFetcher(url);
+                final parsed = await ProfileImporter.parseSubscriptionAsync(
+                  response.body,
+                );
+                if (library.profiles.length + parsed.profiles.length >
+                    maxLibraryProfiles) {
+                  skipped++;
+                  continue;
+                }
+                final entry = _newSubscription(subscription.name, url).copyWith(
+                  lastUpdated: DateTime.now().toUtc(),
+                  profileIds: parsed.profiles.map((p) => p.id).toList(),
+                  usage: response.usage,
+                );
+                library.profiles.addAll(parsed.profiles);
+                library.subscriptions.add(entry);
+                changed = true;
+                knownUrls.add(url);
+              } catch (_) {
+                skipped++;
+              }
+            }
+          }
+        } catch (_) {
+          skipped++;
+        }
+      }
+      if (_disposed) return;
+      result = (
+        profiles: library.profiles.length - _profiles.length,
+        subscriptions: library.subscriptions.length - _subscriptions.length,
+        skipped: skipped,
+      );
+      if (changed) await _storeImportedLibrary(library);
+      _log('File import finished. Processed ${files.length} file(s).');
+    });
+    return result;
+  }
+
+  Future<void> _appendProfiles(List<VpnProfile> imported) async {
+    if (imported.isEmpty) return;
     final updated = [..._profiles, ...imported];
-    if (updated.length > 512) {
-      throw const FormatException('You can save up to 512 profiles.');
+    if (updated.length > maxLibraryProfiles) {
+      throw const FormatException(
+        'You can save up to $maxLibraryProfiles profiles.',
+      );
     }
-    _busy = true;
-    _notify();
-    try {
-      await _saveProfiles(updated);
-      _profiles = updated;
-      _selectedId ??= imported.first.id;
-      await _saveSetting('raah.selected.v1', _selectedId!);
-      await _saveQuickSettingsProfile();
-      _log('Imported ${imported.length} profile(s).');
-      return imported.length;
-    } finally {
-      _busy = false;
-      _notify();
-    }
+    await _saveProfiles(updated);
+    _profiles = updated;
+    _selectedId ??= imported.first.id;
+    await _saveSetting('raah.selected.v1', _selectedId!);
+    await _saveQuickSettingsProfile();
+    _log('Imported ${imported.length} profile(s).');
   }
 
   Future<void> saveProfile(VpnProfile profile) async {
     _assertEditable();
-    final updated = [..._profiles];
-    final index = updated.indexWhere((p) => p.id == profile.id);
-    if (index < 0) {
-      updated.add(profile);
-    } else {
-      if (jsonEncode(updated[index].config) != jsonEncode(profile.config)) {
-        await _clearQuickSettingsProfile();
+    await _editVault(() async {
+      final updated = [..._profiles];
+      final index = updated.indexWhere((p) => p.id == profile.id);
+      if (index < 0) {
+        updated.add(profile);
+      } else {
+        if (jsonEncode(updated[index].config) != jsonEncode(profile.config)) {
+          await _clearQuickSettingsProfile();
+        }
+        updated[index] = profile;
       }
-      updated[index] = profile;
-    }
-    await _saveProfiles(updated);
-    _profiles = updated;
-    _selectedId ??= profile.id;
-    await _saveQuickSettingsProfile();
-    _notify();
+      await _saveProfiles(updated);
+      _profiles = updated;
+      _selectedId ??= profile.id;
+      await _saveQuickSettingsProfile();
+    });
   }
 
   Future<void> updateProfileConfig(
@@ -914,7 +1131,7 @@ class VpnController extends ChangeNotifier {
     String? name,
   }) async {
     _assertEditable();
-    final original = _profiles.where((p) => p.id == id).firstOrNull;
+    final original = _profilesById[id];
     if (original == null) throw const FormatException('Profile not found.');
     final validated = ProfileImporter.validateConfig(
       config,
@@ -929,29 +1146,30 @@ class VpnController extends ChangeNotifier {
     if (name.trim().isEmpty) {
       throw const FormatException('Enter a profile name.');
     }
-    final profile = _profiles.where((p) => p.id == id).firstOrNull;
+    final profile = _profilesById[id];
     if (profile == null) throw const FormatException('Profile not found.');
     await saveProfile(profile.copyWith(name: name.trim()));
   }
 
   Future<void> deleteProfile(String id) async {
     _assertEditable();
-    final updated = _profiles.where((p) => p.id != id).toList();
-    if (updated.length == _profiles.length) return;
-    await _clearQuickSettingsProfile();
-    await _saveProfiles(updated);
-    _profiles = updated;
-    if (_selectedId == id) {
-      _selectedId = updated.firstOrNull?.id;
-      if (_selectedId == null) {
-        await _removeSetting('raah.selected.v1');
-      } else {
-        await _saveSetting('raah.selected.v1', _selectedId!);
+    await _editVault(() async {
+      final updated = _profiles.where((p) => p.id != id).toList();
+      if (updated.length == _profiles.length) return;
+      await _clearQuickSettingsProfile();
+      await _saveProfiles(updated);
+      _profiles = updated;
+      if (_selectedId == id) {
+        _selectedId = updated.firstOrNull?.id;
+        if (_selectedId == null) {
+          await _removeSetting('raah.selected.v1');
+        } else {
+          await _saveSetting('raah.selected.v1', _selectedId!);
+        }
       }
-    }
-    _log('Profile deleted.');
-    await _saveQuickSettingsProfile();
-    _notify();
+      _log('Profile deleted.');
+      await _saveQuickSettingsProfile();
+    });
   }
 
   Future<void> selectProfile(String id) async {
@@ -962,7 +1180,7 @@ class VpnController extends ChangeNotifier {
 
   Future<void> _selectProfile(String id) async {
     _assertEditable(allowConnected: true);
-    final profile = _profiles.where((p) => p.id == id).firstOrNull;
+    final profile = _profilesById[id];
     if (profile == null) throw const FormatException('Profile not found.');
     if (_selectedId == id &&
         (!_status.isConnected || _runningProfile?.id == id)) {
@@ -1139,7 +1357,11 @@ class VpnController extends ChangeNotifier {
       if (next.isConnected) _runningProfile = profile;
       _onStatus(next);
     } on FormatException catch (error) {
-      await _recoverStartFailure(generation, previous, error.message.toString());
+      await _recoverStartFailure(
+        generation,
+        previous,
+        error.message.toString(),
+      );
     } catch (_) {
       await _recoverStartFailure(generation, previous);
     }
@@ -1162,7 +1384,10 @@ class VpnController extends ChangeNotifier {
     if (generation != _generation || _disposed) return;
     if (previous != null && observed?.isConnected == true) {
       _runningProfile = previous;
-      _log(message ?? 'Could not switch the active VPN profile.', level: 'warning');
+      _log(
+        message ?? 'Could not switch the active VPN profile.',
+        level: 'warning',
+      );
       _onStatus(observed!);
     } else {
       _startFailure(generation, message, observed?.trafficBlocked);
@@ -1418,7 +1643,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.32',
+    'appVersion': '0.3.33',
     'platform': preview
         ? 'browser'
         : desktopHost
@@ -1496,22 +1721,25 @@ class VpnController extends ChangeNotifier {
     _assertEditable(allowConnected: true);
     _validateSubscription(name, url);
     url = validateSubscriptionUrl(url.trim()).toString();
-    if (_subscriptions.length >= 64) {
-      throw const FormatException('You can save up to 64 subscriptions.');
+    if (_subscriptions.length >= maxLibrarySubscriptions) {
+      throw const FormatException(
+        'You can save up to $maxLibrarySubscriptions subscriptions.',
+      );
     }
     if (_subscriptions.any(
       (v) => validateSubscriptionUrl(v.url).toString() == url.trim(),
     )) {
       throw const FormatException('This subscription is already saved.');
     }
-    // Use a literal: JavaScript bit shifts truncate 1 << 32 to zero.
-    final subscription = VpnSubscription(
-      id: 's${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}${Random.secure().nextInt(0x100000000).toRadixString(36)}',
-      name: name.trim(),
-      url: url.trim(),
-    );
-    await _replaceSubscription(subscription, adding: true);
+    await _replaceSubscription(_newSubscription(name, url), adding: true);
   }
+
+  VpnSubscription _newSubscription(String name, String url) => VpnSubscription(
+    // Use a literal: JavaScript bit shifts truncate 1 << 32 to zero.
+    id: 's${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}${Random.secure().nextInt(0x100000000).toRadixString(36)}',
+    name: name.trim(),
+    url: url,
+  );
 
   void _validateSubscription(String name, String url) {
     if (preview) {
@@ -1548,10 +1776,11 @@ class VpnController extends ChangeNotifier {
       await _replaceSubscription(next);
       return;
     }
-    final updated = _subscriptions.map((v) => v.id == id ? next : v).toList();
-    await _saveVault(_profiles, updated);
-    _subscriptions = updated;
-    _notify();
+    await _editVault(() async {
+      final updated = _subscriptions.map((v) => v.id == id ? next : v).toList();
+      await _saveVault(_profiles, updated);
+      _subscriptions = updated;
+    });
   }
 
   Future<void> refreshSubscription(String id) async {
@@ -1574,7 +1803,9 @@ class VpnController extends ChangeNotifier {
     try {
       final response = await _subscriptionFetcher(subscription.url);
       failureMessage = 'Could not read the subscription server list.';
-      final parsed = ProfileImporter.parseSubscription(response.body);
+      final parsed = await ProfileImporter.parseSubscriptionAsync(
+        response.body,
+      );
       final oldIds = subscription.profileIds.toSet();
       final oldSelection = selectedProfile;
       final oldProfiles = _profiles.where((p) => oldIds.contains(p.id));
@@ -1583,9 +1814,9 @@ class VpnController extends ChangeNotifier {
         ..._profiles.where((p) => !oldIds.contains(p.id)),
         ...replacements,
       ];
-      if (profiles.length > 512) {
+      if (profiles.length > maxLibraryProfiles) {
         throw const FormatException(
-          'The total number of profiles would exceed 512.',
+          'The total number of profiles would exceed $maxLibraryProfiles.',
         );
       }
       final next = subscription.copyWith(
@@ -1746,26 +1977,29 @@ class VpnController extends ChangeNotifier {
     _assertEditable();
     final subscription = _subscriptions.where((v) => v.id == id).firstOrNull;
     if (subscription == null) return;
-    final removed = subscription.profileIds.toSet();
-    final profiles = removeProfiles
-        ? _profiles.where((p) => !removed.contains(p.id)).toList()
-        : _profiles;
-    final subscriptions = _subscriptions.where((v) => v.id != id).toList();
-    if (profiles.length != _profiles.length) await _clearQuickSettingsProfile();
-    await _saveVault(profiles, subscriptions);
-    _profiles = profiles;
-    _subscriptions = subscriptions;
-    if (selectedProfile == null) {
-      _selectedId = profiles.firstOrNull?.id;
-      if (_selectedId == null) {
-        await _removeSetting('raah.selected.v1');
-      } else {
-        await _saveSetting('raah.selected.v1', _selectedId!);
+    await _editVault(() async {
+      final removed = subscription.profileIds.toSet();
+      final profiles = removeProfiles
+          ? _profiles.where((p) => !removed.contains(p.id)).toList()
+          : _profiles;
+      final subscriptions = _subscriptions.where((v) => v.id != id).toList();
+      if (profiles.length != _profiles.length) {
+        await _clearQuickSettingsProfile();
       }
-    }
-    _log('Subscription deleted.');
-    await _saveQuickSettingsProfile();
-    _notify();
+      await _saveVault(profiles, subscriptions);
+      _profiles = profiles;
+      _subscriptions = subscriptions;
+      if (selectedProfile == null) {
+        _selectedId = profiles.firstOrNull?.id;
+        if (_selectedId == null) {
+          await _removeSetting('raah.selected.v1');
+        } else {
+          await _saveSetting('raah.selected.v1', _selectedId!);
+        }
+      }
+      _log('Subscription deleted.');
+      await _saveQuickSettingsProfile();
+    });
   }
 
   Future<void> _saveQuickSettingsProfile() async {
@@ -1874,9 +2108,6 @@ class VpnController extends ChangeNotifier {
   }
 
   void _notify() {
-    _profileLatency.removeWhere(
-      (id, entry) => !_profiles.any((p) => identical(p, entry.$1)),
-    );
     if (!_disposed) notifyListeners();
   }
 

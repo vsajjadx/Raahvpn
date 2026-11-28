@@ -6,6 +6,7 @@ import '../core/subscriptions.dart';
 import '../core/subscription_fetcher.dart';
 import 'share_entry.dart';
 import 'widgets.dart';
+import 'library_page_controls.dart';
 
 Future<({String name, String url})?> showSubscriptionDialog(
   BuildContext context, {
@@ -24,6 +25,7 @@ class SubscriptionsPage extends StatefulWidget {
 
 class _SubscriptionsPageState extends State<SubscriptionsPage> {
   bool _working = false;
+  int _page = 0;
   bool get _busy => !widget.vpn.ready || widget.vpn.busy || _working;
   bool get _locked => _busy || widget.vpn.status.isConnected;
 
@@ -163,6 +165,9 @@ class _SubscriptionsPageState extends State<SubscriptionsPage> {
     animation: widget.vpn,
     builder: (context, _) {
       final subscriptions = widget.vpn.subscriptions;
+      const pageSize = 16;
+      final pages = (subscriptions.length / pageSize).ceil();
+      final current = pages == 0 ? 0 : _page.clamp(0, pages - 1);
       final locked = _locked;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -246,7 +251,14 @@ class _SubscriptionsPageState extends State<SubscriptionsPage> {
                 ),
               ),
             ),
-          for (final subscription in subscriptions) ...[
+          if (pages > 1)
+            LibraryPageControls(
+              page: current,
+              count: pages,
+              onChanged: (page) => setState(() => _page = page),
+            ),
+          for (final subscription
+              in subscriptions.skip(current * pageSize).take(pageSize)) ...[
             Panel(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,

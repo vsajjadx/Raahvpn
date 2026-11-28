@@ -31,11 +31,15 @@ On Android, install the **ARM64** APK and approve Android's VPN prompt on first 
 
 Import a valid profile or subscription, select a server, and connect. Verify the downloaded files against `SHA256SUMS.txt` on the release page.
 
+## Library backup and import
+
+Open **Settings → Profile storage** to export or import a ZIP containing saved profiles, their configurations, and subscriptions. Import merges the ZIP into the current library. The ZIP contains connection secrets and subscription tokens, so store it privately.
+
+Use **+ → Import files** on the connection screen to open a backup or supported configuration files. You can also drop files onto that screen from Windows Explorer or from an Android file manager that supports cross-app dragging. The library supports up to 5,000 profiles and 1,024 subscriptions within the storage size limit.
+
 ## Network protection
 
-Windows Filtering Platform (WFP) protection is optional and off by default. It requires a full tunnel with no app exclusions, LAN bypass, direct routes, direct selector options, or direct DNS. While enabled, normal network access is blocked when the tunnel is down. Raah's rules persist after exit or a crash.
-
-To restore network access, turn off protection in Raah or run `network-unlock.cmd` and approve the administrator prompt. The recovery command works without WebView2. Turn off protection before removing the portable folder. Boot-time behavior and existing network flows are covered in the [device validation guide](docs/DEVICE_VALIDATION.md).
+On Windows, strict routing protects eligible full-tunnel sessions. A persistent Windows Filtering Platform policy enabled in an earlier Raah release can remain active after exit. If you need to remove that policy, run `network-unlock.cmd` and approve the administrator prompt. The recovery command works without WebView2. See the [device validation guide](docs/DEVICE_VALIDATION.md).
 
 Set Always-on VPN and Block connections without VPN in Android system settings. Raah can restore the encrypted configuration after unlock while VPN permission remains valid and device policy permits it. Disconnecting manually clears recovery for that connection. See the [architecture guide](docs/ARCHITECTURE.md).
 
