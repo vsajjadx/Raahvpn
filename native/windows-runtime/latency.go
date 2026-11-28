@@ -129,7 +129,8 @@ func (s *latencySession) probe(ctx context.Context) LatencyResult {
 }
 
 func retryLatency(code string) bool {
-	return code == "RD-OUTBOUND-HEADER" || code == "RD-TEST-TIMEOUT" ||
+	return code == "RD-OUTBOUND-HEADER" || code == "RD-OUTBOUND-RESET" ||
+		code == "RD-OUTBOUND-CLOSED" || code == "RD-TEST-TIMEOUT" ||
 		(strings.HasPrefix(code, "RD-HTTPS-") && code != "RD-HTTPS-CERTIFICATE")
 }
 

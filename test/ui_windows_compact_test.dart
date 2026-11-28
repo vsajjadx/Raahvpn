@@ -231,6 +231,7 @@ void main() {
     (tester) async {
       SharedPreferences.setMockInitialValues({});
       FlutterSecureStorage.setMockInitialValues({});
+      var latencyRequests = 0;
       final controller = VpnController(
         runtime: _TestTunnel(),
         publicIpProbe: () async => null,
@@ -239,10 +240,12 @@ void main() {
               ? 'trojan://fixture@alpha.example:443#Alpha%20Node'
               : 'trojan://fixture@beta.example:443#Beta%20Node',
         ),
-        latencyProbe: (_) async => const LatencyResult(
-          state: 'failed',
-          message: 'The VPN server refused the connection.',
-        ),
+        latencyProbe: (_) async => ++latencyRequests == 1
+            ? const LatencyResult(
+                state: 'failed',
+                message: 'The VPN server refused the connection.',
+              )
+            : const LatencyResult(state: 'ok', milliseconds: 123),
       );
       await controller.initialize();
       const providerUrl = 'https://provider.example/alpha#Original';
@@ -286,8 +289,10 @@ void main() {
         find.text('The VPN server refused the connection.'),
         findsOneWidget,
       );
-      await tester.tap(find.text('Close'));
+      await tester.tap(find.text('Retest'));
       await tester.pumpAndSettle();
+      expect(latencyRequests, 2);
+      expect(find.text('123 ms'), findsOneWidget);
 
       await tester.tap(find.byTooltip('Profile actions for Alpha Node'));
       await tester.pumpAndSettle();

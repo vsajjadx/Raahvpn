@@ -135,7 +135,7 @@ func TestCandidatePreservesCertificateTrust(t *testing.T) {
 }
 
 func TestHTTPSAlternativeUsesSameAuthenticatedOutbound(t *testing.T) {
-	for _, code := range []string{"RD-HTTPS-TIMEOUT", "RD-OUTBOUND-HEADER"} {
+	for _, code := range []string{"RD-HTTPS-TIMEOUT", "RD-OUTBOUND-HEADER", "RD-OUTBOUND-RESET", "RD-OUTBOUND-CLOSED"} {
 		t.Run(code, func(t *testing.T) {
 			count := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

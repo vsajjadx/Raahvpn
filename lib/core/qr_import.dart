@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:zxing2/qrcode.dart';
 
 import 'host_environment.dart';
+import 'qr_share.dart';
 
 const _camera = MethodChannel('dev.raah.vpn/qr_import');
 const _maxImageBytes = 16 * 1024 * 1024;
@@ -156,7 +157,9 @@ String? _readQrSource(LuminanceSource source, {bool tryGlobal = false}) {
     ];
     for (final binarizer in binarizers) {
       try {
-        return reader.decode(BinaryBitmap(binarizer), hints: hints).text;
+        return decodedQrText(
+          reader.decode(BinaryBitmap(binarizer), hints: hints),
+        );
       } on ReaderException {
         // Try the remaining thresholding and polarity combinations.
       }

@@ -87,10 +87,10 @@ void main() {
 
   test('QR text can be read and imported as the original profile', () {
     final profile = ProfileImporter.parse(
-      'trojan://p%40ss@vpn.example:443#Office',
+      'trojan://p%40ss@vpn.example:443#دفتر',
     ).single;
     final share = SharedEntry.profile(profile);
-    final modules = encodeShareQr(share.link)!;
+    final modules = encodeShareQr(share.shareText)!;
     const quietZone = 4;
     const pixelsPerModule = 5;
     final size = (modules.length + quietZone * 2) * pixelsPerModule;
@@ -112,8 +112,11 @@ void main() {
     final decoded = QRCodeReader().decode(
       BinaryBitmap(HybridBinarizer(source)),
     );
-    expect(decoded.text, share.link);
-    expect(ProfileImporter.parse(decoded.text).single.config, profile.config);
+    expect(decodedQrText(decoded), share.shareText);
+    expect(
+      ProfileImporter.parse(decodedQrText(decoded)).single.config,
+      profile.config,
+    );
   });
 
   test('QR encoding enforces its byte-mode size limit', () {

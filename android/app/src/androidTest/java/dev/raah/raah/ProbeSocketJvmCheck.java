@@ -62,6 +62,8 @@ public final class ProbeSocketJvmCheck {
         }
         testAlternativeTarget("RD-HTTPS-CLOSED");
         testAlternativeTarget("RD-OUTBOUND-HEADER");
+        testAlternativeTarget("RD-OUTBOUND-RESET");
+        testAlternativeTarget("RD-OUTBOUND-CLOSED");
         testAlternativeTarget("RD-TEST-TIMEOUT");
         testNonRetryableErrors();
         System.out.println("PASS: bind before protection, loopback roundtrip, rejected protection stops, safe stages and HTTP statuses");
