@@ -81,9 +81,12 @@ func TestInstalledWebViewRendersConnectionStartup(t *testing.T) {
 		Height  float64
 	}
 	var frames []frame
-	var initialCenter, initialTop, readyTop uintptr
+	type windowPixels struct {
+		center, top, left, right, bottom, corner uintptr
+	}
+	var initial, ready windowPixels
 	var documentColor string
-	sample := func() (center, top uintptr) {
+	sample := func() windowPixels {
 		dwmFlush := windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmFlush")
 		if dwmFlush.Find() == nil {
 			dwmFlush.Call()
@@ -92,21 +95,28 @@ func TestInstalledWebViewRendersConnectionStartup(t *testing.T) {
 		user32.NewProc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
 		dc, _, _ := user32.NewProc("GetDC").Call(0)
 		if dc == 0 {
-			return ^uintptr(0), ^uintptr(0)
+			return windowPixels{center: ^uintptr(0)}
 		}
 		defer user32.NewProc("ReleaseDC").Call(0, dc)
 		getPixel := windows.NewLazySystemDLL("gdi32.dll").NewProc("GetPixel")
-		x := uintptr((bounds.left + bounds.right) / 2)
-		center, _, _ = getPixel.Call(dc, x, uintptr((bounds.top+bounds.bottom)/2))
-		top, _, _ = getPixel.Call(dc, x, uintptr(bounds.top+2))
-		return
+		x, y := (bounds.left+bounds.right)/2, (bounds.top+bounds.bottom)/2
+		read := func(x, y int32) uintptr {
+			pixel, _, _ := getPixel.Call(dc, uintptr(x), uintptr(y))
+			return pixel
+		}
+		return windowPixels{
+			center: read(x, y), top: read(x, bounds.top+2),
+			left: read(bounds.left+2, y), right: read(bounds.right-3, y),
+			bottom: read(x, bounds.bottom-3),
+			corner: read(bounds.left, bounds.top),
+		}
 	}
 	report := func(visible bool, width, height float64, background string) {
 		frames = append(frames, frame{visible, width, height})
 		switch len(frames) {
 		case 1:
 			documentColor = background
-			_, readyTop = sample()
+			ready = sample()
 			window.Dispatch(func() {
 				show := user32.NewProc("ShowWindow")
 				show.Call(hwnd, 0) // Simulate hiding to the tray.
@@ -133,7 +143,7 @@ func TestInstalledWebViewRendersConnectionStartup(t *testing.T) {
 	// Sample the exposed WebView2 surface before HTML or Flutter can paint.
 	window.Dispatch(func() {
 		user32.NewProc("SetForegroundWindow").Call(hwnd)
-		initialCenter, initialTop = sample()
+		initial = sample()
 		window.Navigate(host.URL())
 	})
 	window.Run()
@@ -143,12 +153,49 @@ func TestInstalledWebViewRendersConnectionStartup(t *testing.T) {
 	for _, pixel := range []struct {
 		label string
 		color uintptr
-	}{{"before navigation", initialCenter}, {"top edge before navigation", initialTop}, {"top edge after Flutter", readyTop}} {
+	}{
+		{"before navigation", initial.center}, {"top at startup", initial.top},
+		{"left at startup", initial.left}, {"right at startup", initial.right},
+		{"bottom at startup", initial.bottom}, {"top after Flutter", ready.top},
+		{"left after Flutter", ready.left}, {"right after Flutter", ready.right},
+		{"bottom after Flutter", ready.bottom},
+	} {
 		t.Logf("%s: COLORREF %#08x", pixel.label, pixel.color)
 		if pixel.color == ^uintptr(0) || pixel.color&0xff > 65 ||
 			(pixel.color>>8)&0xff > 65 || (pixel.color>>16)&0xff > 65 {
 			t.Errorf("expected a dark pixel %s, got %#08x", pixel.label, pixel.color)
 		}
+	}
+
+	region, _, _ := frameGDI.NewProc("CreateRectRgn").Call(0, 0, 0, 0)
+	if region == 0 {
+		t.Fatal("could not create a region for checking the rounded window")
+	}
+	defer frameGDI.NewProc("DeleteObject").Call(region)
+	if kind, _, _ := user32.NewProc("GetWindowRgn").Call(hwnd, region); kind == 0 {
+		t.Fatal("the rounded window clip was not installed")
+	}
+	var rect captionRect
+	user32.NewProc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&rect)))
+	width, height := rect.right-rect.left, rect.bottom-rect.top
+	pointInRegion := frameGDI.NewProc("PtInRegion")
+	for _, point := range []captionPoint{{0, 0}, {width - 1, 0}, {0, height - 1}, {width - 1, height - 1}} {
+		if hit, _, _ := pointInRegion.Call(region, uintptr(point.x), uintptr(point.y)); hit != 0 {
+			t.Errorf("square corner at %+v", point)
+		}
+	}
+
+	var cornerStyle, borderColor uint32
+	getAttribute := windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmGetWindowAttribute")
+	corners, _, _ := getAttribute.Call(hwnd, 33, uintptr(unsafe.Pointer(&cornerStyle)), unsafe.Sizeof(cornerStyle))
+	if corners == 0 {
+		if cornerStyle != 2 || ready.corner == ready.top {
+			t.Errorf("expected a clipped rounded corner: preference=%d corner=%#08x top=%#08x", cornerStyle, ready.corner, ready.top)
+		}
+		t.Logf("rounded preference %d, clipped corner COLORREF %#08x", cornerStyle, ready.corner)
+	}
+	if result, _, _ := getAttribute.Call(hwnd, 34, uintptr(unsafe.Pointer(&borderColor)), unsafe.Sizeof(borderColor)); result == 0 && borderColor != 0xfffffffe {
+		t.Errorf("unexpected DWM border color %#08x", borderColor)
 	}
 
 	if len(frames) != 2 {

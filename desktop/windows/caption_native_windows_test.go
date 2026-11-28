@@ -71,12 +71,27 @@ func TestWindowFrameStaysCaptionlessWithClientControls(t *testing.T) {
 	if dw, dh := wantWidth-int(outer.right-outer.left), wantHeight-int(outer.bottom-outer.top); dw < -2 || dw > 2 || dh < -2 || dh > 2 {
 		t.Fatalf("unexpected reserved space outside the client area: %d x %d", dw, dh)
 	}
-	if clientOrigin.y != outer.top {
-		t.Fatalf("top resize frame still occupies %d pixels", clientOrigin.y-outer.top)
+	if clientOrigin.x != outer.left || clientOrigin.y != outer.top ||
+		rect.right != outer.right-outer.left || rect.bottom != outer.bottom-outer.top {
+		t.Fatalf("client does not fill the window: client=%+v origin=%+v outer=%+v", rect, clientOrigin, outer)
 	}
-	point := uintptr(uint16(outer.left+(outer.right-outer.left)/2)) | uintptr(uint16(outer.top+2))<<16
-	if hit, _, _ := send.Call(hwnd, 0x0084, 0, point); hit != 12 {
-		t.Fatalf("top edge lost its resize hit: %d", hit)
+	for _, sample := range []struct {
+		x, y int32
+		hit  uintptr
+	}{
+		{outer.left + 2, outer.top + 2, 13},
+		{(outer.left + outer.right) / 2, outer.top + 2, 12},
+		{outer.right - 3, outer.top + 2, 14},
+		{outer.left + 2, (outer.top + outer.bottom) / 2, 10},
+		{outer.right - 3, (outer.top + outer.bottom) / 2, 11},
+		{outer.left + 2, outer.bottom - 3, 16},
+		{(outer.left + outer.right) / 2, outer.bottom - 3, 15},
+		{outer.right - 3, outer.bottom - 3, 17},
+	} {
+		point := uintptr(uint16(sample.x)) | uintptr(uint16(sample.y))<<16
+		if hit, _, _ := send.Call(hwnd, 0x0084, 0, point); hit != sample.hit {
+			t.Fatalf("resize hit at (%d, %d): got %d, want %d", sample.x, sample.y, hit, sample.hit)
+		}
 	}
 	send.Call(hwnd, windowControlMessage, minimizeWindowControl, 0)
 	if iconic, _, _ := user32.NewProc("IsIconic").Call(hwnd); iconic == 0 {

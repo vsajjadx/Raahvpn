@@ -20,6 +20,7 @@ const (
 var (
 	frameControls  = windows.NewLazySystemDLL("comctl32.dll")
 	frameMemory    = kernel32.NewProc("RtlMoveMemory")
+	frameGDI       = windows.NewLazySystemDLL("gdi32.dll")
 	windowFramesMu sync.Mutex
 	windowFrames   = map[uintptr]*windowFrame{}
 	frameCallback  uintptr
@@ -28,8 +29,9 @@ var (
 func init() { frameCallback = windows.NewCallback(windowFrameProc) }
 
 type windowFrame struct {
-	hwnd           uintptr
-	setMinimumSize func(int, int)
+	hwnd                                      uintptr
+	setMinimumSize                            func(int, int)
+	regionWidth, regionHeight, regionDiameter int32
 }
 
 func findWindowFrame(hwnd uintptr) *windowFrame {
@@ -53,7 +55,7 @@ func installWindowFrame(hwnd uintptr, setMinimumSize func(int, int)) {
 		return
 	}
 	windowFramesMu.Lock()
-	windowFrames[hwnd] = &windowFrame{hwnd, setMinimumSize}
+	windowFrames[hwnd] = &windowFrame{hwnd: hwnd, setMinimumSize: setMinimumSize}
 	windowFramesMu.Unlock()
 	const index = ^uintptr(15) // GWL_STYLE
 	getStyle := user32.NewProc("GetWindowLongW")
@@ -110,36 +112,30 @@ func windowFrameProc(hwnd, msg, wParam, lParam, id, ref uintptr) uintptr {
 			frameMemory.Call(lParam, uintptr(unsafe.Pointer(&styles)), unsafe.Sizeof(styles))
 		}
 	case 0x0083: // WM_NCCALCSIZE
-		// Keep native side/bottom sizing, and let WebView2 paint to the
-		// top edge. Both message forms begin with the new window RECT.
-		if lParam == 0 {
-			break
+		// The entire visible surface belongs to WebView2. Preserve the
+		// input rectangle so USER32 has no rim to paint.
+		if lParam != 0 {
+			return 0
 		}
-		var rect captionRect
-		frameMemory.Call(uintptr(unsafe.Pointer(&rect)), lParam, unsafe.Sizeof(rect))
-		top := rect.top
-		frameDefault(hwnd, msg, wParam, lParam)
-		frameMemory.Call(uintptr(unsafe.Pointer(&rect)), lParam, unsafe.Sizeof(rect))
-		rect.top = top
-		frameMemory.Call(lParam, uintptr(unsafe.Pointer(&rect)), unsafe.Sizeof(rect))
-		return 0
 	case 0x0086: // WM_NCACTIVATE
-		// Update the activation state without asking USER32 to repaint
-		// a stock non-client strip over the client-drawn top edge.
 		return frameDefault(hwnd, msg, wParam, ^uintptr(0))
 	case 0x0084: // WM_NCHITTEST
-		hit := frameDefault(hwnd, msg, wParam, lParam)
-		if hit == 13 || hit == 14 { // HTTOPLEFT / HTTOPRIGHT
-			return hit
-		}
-		var rect captionRect
-		ok, _, _ := user32.NewProc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&rect)))
+		var bounds captionRect
+		ok, _, _ := user32.NewProc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
 		x, y := int32(int16(lParam)), int32(int16(lParam>>16))
-		if ok != 0 && x >= rect.left && x < rect.right &&
-			y >= rect.top && y-rect.top < physicalPixels(4, windowDPI(hwnd)) {
-			return 12 // HTTOP
+		if ok != 0 {
+			edge := physicalPixels(5, windowDPI(hwnd))
+			if hit := clientResizeHit(bounds, x, y, edge); hit != 0 {
+				return uintptr(hit)
+			}
 		}
-		return hit
+		return frameDefault(hwnd, msg, wParam, lParam)
+	case 0x0005: // WM_SIZE
+		result := frameDefault(hwnd, msg, wParam, lParam)
+		if wParam != 1 { // SIZE_MINIMIZED
+			frame.roundWindow()
+		}
+		return result
 	case windowControlMessage:
 		frame.control(wParam)
 		return 0
@@ -192,6 +188,30 @@ func windowFrameProc(hwnd, msg, wParam, lParam, id, ref uintptr) uintptr {
 		removeWindowFrame(hwnd)
 	}
 	return frameDefault(hwnd, msg, wParam, lParam)
+}
+
+func (f *windowFrame) roundWindow() {
+	var bounds captionRect
+	ok, _, _ := user32.NewProc("GetWindowRect").Call(f.hwnd, uintptr(unsafe.Pointer(&bounds)))
+	width, height := bounds.right-bounds.left, bounds.bottom-bounds.top
+	diameter := physicalPixels(16, windowDPI(f.hwnd))
+	if ok == 0 || width <= 0 || height <= 0 ||
+		(width == f.regionWidth && height == f.regionHeight && diameter == f.regionDiameter) {
+		return
+	}
+	region, _, _ := frameGDI.NewProc("CreateRoundRectRgn").Call(
+		0, 0, uintptr(width), uintptr(height), uintptr(diameter), uintptr(diameter),
+	)
+	if region == 0 {
+		return
+	}
+	// Use a real clip region because Windows can ignore its preferred
+	// corner style for fully custom frames or on some graphics setups.
+	f.regionWidth, f.regionHeight, f.regionDiameter = width, height, diameter
+	if result, _, _ := user32.NewProc("SetWindowRgn").Call(f.hwnd, region, 1); result == 0 {
+		frameGDI.NewProc("DeleteObject").Call(region)
+		f.regionWidth, f.regionHeight, f.regionDiameter = 0, 0, 0
+	}
 }
 
 func (f *windowFrame) control(command uintptr) {

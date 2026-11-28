@@ -46,6 +46,9 @@ func windowDPI(hwnd uintptr) uint32 {
 }
 
 func outerWindowSize(hwnd uintptr, width, height int, dpi uint32) (int, int) {
+	if findWindowFrame(hwnd) != nil {
+		return int(physicalPixels(width, dpi)), int(physicalPixels(height, dpi))
+	}
 	rect := nativeRect{right: physicalPixels(width, dpi), bottom: physicalPixels(height, dpi)}
 	style, _, _ := user32.NewProc("GetWindowLongW").Call(hwnd, ^uintptr(15))   // GWL_STYLE = -16
 	exStyle, _, _ := user32.NewProc("GetWindowLongW").Call(hwnd, ^uintptr(19)) // GWL_EXSTYLE = -20
@@ -58,14 +61,7 @@ func outerWindowSize(hwnd uintptr, width, height int, dpi uint32) (int, int) {
 	}
 	if ok == 0 {
 		// A failed optional geometry call must not prevent opening the window.
-		extraHeight := 39
-		if findWindowFrame(hwnd) != nil {
-			extraHeight = 8
-		}
-		return int(physicalPixels(width+16, dpi)), int(physicalPixels(height+extraHeight, dpi))
-	}
-	if findWindowFrame(hwnd) != nil {
-		rect.top = 0
+		return int(physicalPixels(width+16, dpi)), int(physicalPixels(height+39, dpi))
 	}
 	return int(rect.right - rect.left), int(rect.bottom - rect.top)
 }
@@ -101,6 +97,9 @@ func configureCompactWindow(window webview2.WebView) {
 		flags |= 0x0002 // keep the position selected by the library
 	}
 	_, _, _ = user32.NewProc("SetWindowPos").Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(width), uintptr(height), flags)
+	if frame := findWindowFrame(hwnd); frame != nil {
+		frame.roundWindow()
+	}
 }
 
 func configureWindowAppearance(hwnd uintptr) {
@@ -123,8 +122,11 @@ func configureWindowAppearance(hwnd uintptr) {
 	// Prevent DWM from blending a bright outline into the first visible
 	// frames while opening or restoring the window.
 	setAttribute.Call(hwnd, 3, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark)) // DWMWA_TRANSITIONS_FORCEDISABLED
-	renderingDisabled := int32(1)                                                   // DWMNCRP_DISABLED
-	setAttribute.Call(hwnd, 2, uintptr(unsafe.Pointer(&renderingDisabled)), unsafe.Sizeof(renderingDisabled))
+	// Use DWM for the window shape and shadows, with no stock resize rim.
+	renderingEnabled := int32(2) // DWMNCRP_ENABLED
+	setAttribute.Call(hwnd, 2, uintptr(unsafe.Pointer(&renderingEnabled)), unsafe.Sizeof(renderingEnabled))
+	rounded := uint32(2) // DWMWCP_ROUND, Windows 11
+	setAttribute.Call(hwnd, 33, uintptr(unsafe.Pointer(&rounded)), unsafe.Sizeof(rounded))
 	// Windows 11 draws this outline separately from the resize frame.
 	noBorder := uint32(0xfffffffe) // DWMWA_COLOR_NONE
 	setAttribute.Call(hwnd, 34, uintptr(unsafe.Pointer(&noBorder)), unsafe.Sizeof(noBorder))
