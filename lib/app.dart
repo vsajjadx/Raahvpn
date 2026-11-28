@@ -744,7 +744,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     }
   });
 
-  Widget fastestServerActions() {
+  Widget fastestServerActions({bool fillWidth = false}) {
     final active = vpn.switchFastestEnabled;
     final buttonStyle = OutlinedButton.styleFrom(
       minimumSize: const Size(0, 36),
@@ -757,9 +757,10 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
-          mainAxisSize: MainAxisSize.min,
+          mainAxisSize: fillWidth ? MainAxisSize.max : MainAxisSize.min,
           children: [
             Flexible(
+              fit: fillWidth ? FlexFit.tight : FlexFit.loose,
               child: OutlinedButton(
                 onPressed: canFindFastest ? findFastestServer : null,
                 style: buttonStyle,
@@ -775,6 +776,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
             ),
             const SizedBox(width: 8),
             Flexible(
+              fit: fillWidth ? FlexFit.tight : FlexFit.loose,
               child: Tooltip(
                 message: active ? 'Turn off automatic server switching' : 'Switch automatically if the active server stops responding',
                 child: Semantics(
@@ -894,7 +896,9 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
         ? vpn.connectionLatency?.message
         : null,
     latency: connected ? connectionDelay() : null,
-    fastestAction: vpn.profiles.isEmpty ? null : fastestServerActions(),
+    fastestAction: vpn.profiles.isEmpty
+        ? null
+        : fastestServerActions(fillWidth: true),
     profile: vpn.connectionProfile,
     exitCountryCode: vpn.exitCountryCode,
     exitIpAddress: vpn.exitIpAddress,

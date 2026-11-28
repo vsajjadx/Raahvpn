@@ -79,6 +79,7 @@ class WindowsConnection extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         AnimatedContainer(
+          key: const ValueKey('connection-card'),
           duration: const Duration(milliseconds: 220),
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(

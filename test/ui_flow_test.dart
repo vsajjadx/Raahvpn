@@ -63,6 +63,18 @@ void main() {
       await tester.tap(find.widgetWithText(FilledButton, 'Add profile'));
       await tester.pumpAndSettle();
       expect(controller.profiles.single.name, 'Scanned');
+      final card = tester.getRect(find.byKey(const ValueKey('connection-card')));
+      final fastest = tester.getRect(
+        find.widgetWithText(OutlinedButton, 'Fastest server'),
+      );
+      final switchFastest = tester.getRect(
+        find.widgetWithText(OutlinedButton, 'Switch fastest'),
+      );
+      expect(fastest.left, card.left);
+      expect(switchFastest.right, card.right);
+      expect(fastest.width, switchFastest.width);
+      expect(fastest.top, switchFastest.top);
+      expect(fastest.top, greaterThan(card.bottom));
 
       await tester.tap(
         find.byTooltip('Add profile or subscription').hitTestable(),

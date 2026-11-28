@@ -60,6 +60,13 @@ void main() {
         'Switch fastest',
       );
       expect(switchFastest.hitTestable(), findsOneWidget);
+      final card = tester.getRect(find.byKey(const ValueKey('connection-card')));
+      final fastestRect = tester.getRect(fastest);
+      final switchRect = tester.getRect(switchFastest);
+      expect(fastestRect.left, card.left);
+      expect(switchRect.right, card.right);
+      expect(fastestRect.width, switchRect.width);
+      expect(fastestRect.top, greaterThan(card.bottom));
       expect(
         tester.getTopLeft(switchFastest).dy,
         tester.getTopLeft(fastest).dy,
