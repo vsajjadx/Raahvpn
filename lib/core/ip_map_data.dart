@@ -34,7 +34,10 @@ class IpMapTile {
 }
 
 class IpMapScene {
-  const IpMapScene(this.center, this.tiles);
+  const IpMapScene(this.center, this.tiles, this.countryCode, this.overview);
+
+  final String countryCode;
+  final List<List<int>> overview;
 
   /// The horizontal span in Mercator degrees at the card's default zoom.
   static const span = 2.35;
@@ -51,18 +54,34 @@ class IpMapData {
   final AssetBundle _bundle;
   Future<Map<String, dynamic>>? _index;
   Future<ByteData>? _terrain;
+  Future<List<List<int>>>? _overview;
 
   Future<IpMapScene?> locate(String address) async {
     try {
-      final point = await _point(address);
-      if (point == null) return null;
-      return IpMapScene(point, await _tiles(point));
+      final location = await _location(address);
+      if (location == null) return null;
+      return IpMapScene(
+        location.point,
+        await _tiles(location.point),
+        location.countryCode,
+        await (_overview ??= _loadOverview()),
+      );
     } catch (_) {
       return null;
     }
   }
 
-  Future<IpMapPoint?> _point(String address) async {
+  Future<List<List<int>>> _loadOverview() async {
+    final data = await _bundle.load('${_assets}overview.z');
+    final bytes = ZLibDecoder().decodeBytes(Uint8List.sublistView(data));
+    return (jsonDecode(utf8.decode(bytes)) as List)
+        .map((polygon) => (polygon as List).cast<int>())
+        .toList(growable: false);
+  }
+
+  Future<({IpMapPoint point, String countryCode})?> _location(
+    String address,
+  ) async {
     if (address.isEmpty || address.length > 45 || address.contains('%')) {
       return null;
     }
@@ -90,7 +109,7 @@ class IpMapData {
     if (blockIndex < 0) return null;
     final prefix = starts[blockIndex][1] as int;
     final suffix = ip.length - prefix;
-    final stride = suffix + 4;
+    final stride = suffix + 6;
     final file = '$family-${blockIndex.toString().padLeft(3, '0')}.z';
     final block = await _bundle.load('$_assets$file');
     final entries = ZLibDecoder().decodeBytes(Uint8List.sublistView(block));
@@ -115,7 +134,13 @@ class IpMapData {
     final latitude = raw.getInt16(offset) / 100;
     final longitude = raw.getInt16(offset + 2) / 100;
     if (latitude.abs() > 85 || longitude.abs() > 180) return null;
-    return IpMapPoint(latitude, longitude);
+    final country = String.fromCharCodes(
+      entries.getRange(offset + 4, offset + 6),
+    );
+    if (!RegExp(r'^[A-Z]{2}$').hasMatch(country) || country == 'ZZ') {
+      return null;
+    }
+    return (point: IpMapPoint(latitude, longitude), countryCode: country);
   }
 
   Future<List<IpMapTile>> _tiles(IpMapPoint center) async {

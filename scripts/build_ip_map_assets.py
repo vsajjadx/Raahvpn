@@ -12,7 +12,7 @@ from pathlib import Path
 
 BLOCK_SIZE = 65536
 TILE_SIZE = 4
-MISSING = (-32768, -32768)
+MISSING = (-32768, -32768, b"ZZ")
 
 
 def write_ip_assets(source, destination):
@@ -35,7 +35,7 @@ def write_ip_assets(source, destination):
         payload = bytearray()
         for key, point in block:
             payload.extend(key.to_bytes(width, "big")[shared:])
-            payload.extend(struct.pack(">hh", *point))
+            payload.extend(struct.pack(">hh2s", *point))
         (destination / name).write_bytes(zlib.compress(payload, level=9))
         block.clear()
 
@@ -70,7 +70,7 @@ def write_ip_assets(source, destination):
             if country != "ZZ" and city and lat and lon:
                 latitude, longitude = float(lat), float(lon)
                 if -85 <= latitude <= 85 and -180 <= longitude <= 180 and (latitude or longitude):
-                    point = (round(latitude * 100), round(longitude * 100))
+                    point = (round(latitude * 100), round(longitude * 100), country.encode("ascii"))
             add(start, point)
             previous_end = end
     if previous_end < (1 << (width * 8)) - 1:
@@ -118,6 +118,16 @@ def write_map_assets(source, destination):
             geoms.extend(flattened(geometry, kind))
         layers.append((geoms, STRtree(geoms), kind))
         print(name, len(geoms))
+
+    # The small world overview stays visible while the camera travels between tiles.
+    overview = []
+    for land in layers[0][0]:
+        for polygon in flattened(land.simplify(0.42), "Polygon"):
+            if polygon.area >= 0.35:
+                overview.append([round(value * 100) for coord in polygon.exterior.coords for value in coord[:2]])
+    (destination / "overview.z").write_bytes(zlib.compress(
+        json.dumps(overview, separators=(",", ":")).encode(), level=9
+    ))
 
     cities, city_geoms = [], []
     for feature in features("populated_places"):

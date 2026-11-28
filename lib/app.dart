@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'core/controller.dart';
+import 'core/ip_map_data.dart';
 import 'core/models.dart';
 import 'core/profile_backup.dart';
 import 'core/profile_files.dart';
@@ -111,6 +112,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
   bool _readingFiles = false;
   bool _readingQr = false;
   Future<String?>? _publicIp;
+  Future<IpMapScene?>? _publicMap;
   static const labels = [
     'Connection',
     'Servers',
@@ -187,9 +189,17 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
         vpn.status.state == 'disconnected' &&
         !vpn.status.trafficBlocked &&
         !vpn.preview) {
-      _publicIp ??= vpn.readPublicIp();
+      if (_publicIp == null) {
+        final ip = vpn.readPublicIp();
+        _publicIp = ip;
+        _publicMap = ip.then(
+          (address) =>
+              address == null ? null : IpMapData.shared.locate(address),
+        );
+      }
     } else {
       _publicIp = null;
+      _publicMap = null;
     }
   }
 
@@ -1004,6 +1014,8 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     exitCountryCode: vpn.exitCountryCode,
     exitIpAddress: vpn.exitIpAddress,
     publicIp: _publicIp,
+    publicMap: _publicMap,
+    exitMap: vpn.exitMapScene,
     onReleaseNetwork: vpn.status.trafficBlocked && !connected && !vpn.busy
         ? () => act(vpn.disconnect)
         : null,

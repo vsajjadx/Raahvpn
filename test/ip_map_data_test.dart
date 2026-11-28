@@ -22,11 +22,20 @@ void main() {
     },
   );
 
+  test('the city point and country are read from the same IP range', () async {
+    final scene = (await IpMapData().locate('85.93.2.163'))!;
+    expect(scene.countryCode, 'DE');
+    expect(scene.center.latitude, closeTo(48.90, .01));
+    expect(scene.center.longitude, closeTo(13.18, .01));
+    expect(scene.overview, isNotEmpty);
+  });
+
   test(
     'offline map locates an IPv6 address and omits unsupported locations',
     () async {
       final data = IpMapData();
       final scene = await data.locate('2001:4860:4860::8888');
+      expect(scene?.countryCode, 'CA');
       expect(scene?.center.latitude, closeTo(45.50, .01));
       expect(scene?.center.longitude, closeTo(-73.57, .01));
       for (final ip in [

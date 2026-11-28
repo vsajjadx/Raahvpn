@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../core/ip_map_data.dart';
 import '../core/models.dart';
 import '../core/runtime_types.dart';
 import 'ip_location_map.dart';
@@ -22,6 +23,8 @@ class WindowsConnection extends StatelessWidget {
     this.exitCountryCode,
     this.exitIpAddress,
     this.publicIp,
+    this.publicMap,
+    this.exitMap,
     this.onReleaseNetwork,
   });
 
@@ -32,6 +35,8 @@ class WindowsConnection extends StatelessWidget {
   final String? exitCountryCode;
   final String? exitIpAddress;
   final Future<String?>? publicIp;
+  final Future<IpMapScene?>? publicMap;
+  final IpMapScene? exitMap;
   final VpnStatus status;
   final String elapsed;
   final VpnProfile? profile;
@@ -322,19 +327,19 @@ class WindowsConnection extends StatelessWidget {
             ),
           ),
         ),
-        if (connected && exitIpAddress != null)
-          IpLocationMap(address: exitIpAddress!)
-        else if (status.state == 'disconnected' &&
-            !status.trafficBlocked &&
-            publicIp != null)
-          FutureBuilder<String?>(
-            future: publicIp,
-            builder: (context, snapshot) =>
-                snapshot.connectionState == ConnectionState.done &&
-                    snapshot.data != null
-                ? IpLocationMap(address: snapshot.data!)
-                : const SizedBox.shrink(),
-          ),
+        FutureBuilder<IpMapScene?>(
+          future: publicMap,
+          builder: (context, snapshot) {
+            final scene = connected
+                ? exitMap
+                : status.state == 'disconnected' &&
+                      !status.trafficBlocked &&
+                      snapshot.connectionState == ConnectionState.done
+                ? snapshot.data
+                : null;
+            return IpLocationMap(scene: scene);
+          },
+        ),
       ],
     );
   }

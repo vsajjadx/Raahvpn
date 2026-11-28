@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'config_builder.dart';
 import 'iran_routing.dart';
+import 'ip_map_data.dart';
 import 'latency.dart';
 import 'library_limits.dart';
 import 'models.dart';
@@ -71,6 +72,8 @@ class VpnController extends ChangeNotifier {
   String? get exitCountryCode => _exitCountryCode;
   String? _exitIpAddress;
   String? get exitIpAddress => _exitIpAddress;
+  IpMapScene? _exitMapScene;
+  IpMapScene? get exitMapScene => _exitMapScene;
   final Map<String, (VpnProfile, LatencyResult)> _profileLatency = {};
   // Windows has two candidate slots. Android shares three workers with live probes.
   static const int _candidateProbeLimit = 2;
@@ -650,10 +653,14 @@ class VpnController extends ChangeNotifier {
     if (verified) _verifiedIdentityAttemptEpoch = epoch;
     _pendingIdentityEpoch = epoch;
     final ConnectionIdentity? identity;
+    final IpMapScene? scene;
     try {
       identity = await _connectionIdentityProbe().timeout(
         const Duration(seconds: 9),
       );
+      if (_disposed || epoch != _latencyEpoch || !_status.isConnected) return;
+      final address = identity?.ipAddress;
+      scene = address == null ? null : await IpMapData.shared.locate(address);
     } catch (_) {
       return;
     } finally {
@@ -665,11 +672,12 @@ class VpnController extends ChangeNotifier {
         identity == null) {
       return;
     }
-    final country = identity.countryCode;
+    final country = scene?.countryCode ?? identity.countryCode;
     if (country != null && RegExp(r'^[A-Z]{2}$').hasMatch(country)) {
       _exitCountryCode = country;
     }
     _exitIpAddress = identity.ipAddress;
+    _exitMapScene = scene;
     _notify();
   }
 
@@ -1654,7 +1662,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.34',
+    'appVersion': '0.3.35',
     'platform': preview
         ? 'browser'
         : desktopHost
@@ -2103,6 +2111,7 @@ class VpnController extends ChangeNotifier {
       _cancelFailoverConfirmation();
       _exitCountryCode = null;
       _exitIpAddress = null;
+      _exitMapScene = null;
       ++_latencyEpoch;
       _latencyTimer?.cancel();
       _connectionLatency = null;
