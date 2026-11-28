@@ -87,7 +87,9 @@ async function main() {
     await page.route(`${address}api`, async route => {
       const request = route.request().postDataJSON();
       if (request.method === 'probeLatency') {
-        if (request.args.locate) return route.fulfill({json:{result:{kind:'location',state:'ok',countryCode:'NL',ipAddress:'2001:db8::77'}}});
+        if (request.args.locate) return route.fulfill({json:{result:healthy
+          ? {kind:'location',state:'ok',countryCode:'NL',ipAddress:'2001:db8::77'}
+          : {kind:'location',state:'failed'}}});
         if (request.args.connected) return route.fulfill({json:{result: healthy ? {kind:'https',state:'ok',milliseconds:87} : {kind:'https',state:'failed',message:'Test fixture: HTTPS response unavailable.'}}});
         const config = JSON.parse(request.args.config);
         assert(config.dns && config.outbounds);

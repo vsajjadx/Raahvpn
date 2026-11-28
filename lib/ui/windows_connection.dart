@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/models.dart';
 import '../core/runtime_types.dart';
+import 'ip_location_map.dart';
 import 'server_location.dart';
 
 const windowsCanvas = Color(0xff10161f);
@@ -321,6 +322,19 @@ class WindowsConnection extends StatelessWidget {
             ),
           ),
         ),
+        if (connected && exitIpAddress != null)
+          IpLocationMap(address: exitIpAddress!)
+        else if (status.state == 'disconnected' &&
+            !status.trafficBlocked &&
+            publicIp != null)
+          FutureBuilder<String?>(
+            future: publicIp,
+            builder: (context, snapshot) =>
+                snapshot.connectionState == ConnectionState.done &&
+                    snapshot.data != null
+                ? IpLocationMap(address: snapshot.data!)
+                : const SizedBox.shrink(),
+          ),
       ],
     );
   }

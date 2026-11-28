@@ -13,7 +13,7 @@ const (
 	// The compact dashboard dimensions are client-area logical pixels. Windows
 	// adds its native frame; the window can still be resized.
 	compactClientWidth  = 368
-	compactClientHeight = 296
+	compactClientHeight = 384
 	minimumClientWidth  = 338
 	minimumClientHeight = 245
 )

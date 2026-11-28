@@ -18,7 +18,7 @@ The screenshots use demonstration profiles.
 - Import connection links, WireGuard `.conf` files, OpenVPN `.ovpn` files, and sing-box JSON. Open the QR shortcut on the home screen to scan with the Android camera or select an image on either platform.
 - Store HTTPS subscriptions and profiles in encrypted storage. Refresh the selected subscription from the connection screen to update profiles and any usage figures supplied by the provider.
 - Measure Real Delay over HTTPS and use **Fastest server** for a one-time selection. Enable **Switch fastest** to use measured backups if the active connection fails.
-- Use encrypted DNS, IPv6, custom MTU, and optional LAN bypass. The connection screen displays the connected country flag when the location is known.
+- Use encrypted DNS, IPv6, custom MTU, and optional LAN bypass. The connection screen displays the connected country flag and a compact offline map with an approximate IP location when available.
 - Toggle the VPN from Android Quick Settings or minimize the Windows app to the system tray.
 
 The bundled engine is based on **sing-box 1.14.4**. It includes VLESS/Reality, VMess, Trojan, Shadowsocks, SSH, WireGuard, OpenVPN, Tor, IKEv2/IPsec, L2TP/IPsec, SSTP, SoftEther, and standard MASQUE. Windows also supports PPTP through its system RAS adapter. See the supported import formats and protocol requirements in the [protocol reference](docs/PROTOCOLS.md).

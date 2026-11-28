@@ -65,6 +65,8 @@ class VpnController extends ChangeNotifier {
   bool get failoverInProgress => _automaticSearch;
   String? get failoverMessage => _failoverMessage;
   int? _countryAttemptEpoch;
+  int? _verifiedIdentityAttemptEpoch;
+  int? _pendingIdentityEpoch;
   String? _exitCountryCode;
   String? get exitCountryCode => _exitCountryCode;
   String? _exitIpAddress;
@@ -633,13 +635,20 @@ class VpnController extends ChangeNotifier {
       level: result.successful ? 'info' : 'warning',
     );
     _notify();
-    if (result.successful) unawaited(_findExitIdentity(epoch));
+    unawaited(_findExitIdentity(epoch, verified: result.successful));
     return result;
   }
 
-  Future<void> _findExitIdentity(int epoch) async {
-    if (_countryAttemptEpoch == epoch) return;
+  Future<void> _findExitIdentity(int epoch, {required bool verified}) async {
+    if (_pendingIdentityEpoch == epoch ||
+        _exitIpAddress != null ||
+        (_countryAttemptEpoch == epoch &&
+            (!verified || _verifiedIdentityAttemptEpoch == epoch))) {
+      return;
+    }
     _countryAttemptEpoch = epoch;
+    if (verified) _verifiedIdentityAttemptEpoch = epoch;
+    _pendingIdentityEpoch = epoch;
     final ConnectionIdentity? identity;
     try {
       identity = await _connectionIdentityProbe().timeout(
@@ -647,6 +656,8 @@ class VpnController extends ChangeNotifier {
       );
     } catch (_) {
       return;
+    } finally {
+      if (_pendingIdentityEpoch == epoch) _pendingIdentityEpoch = null;
     }
     if (_disposed ||
         epoch != _latencyEpoch ||
@@ -1643,7 +1654,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.33',
+    'appVersion': '0.3.34',
     'platform': preview
         ? 'browser'
         : desktopHost

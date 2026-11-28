@@ -61,6 +61,7 @@ type desktopHost struct {
 	pickImportFile       func(bool) (*string, error)
 	pickShareDestination func(string) (*string, error)
 	openTimeZoneSettings func() error
+	openIpMapAttribution func() error
 	client               *http.Client
 }
 
@@ -239,6 +240,19 @@ func (h *desktopHost) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.Method == "saveSharedEntry" {
 		h.saveSharedEntry(ctx, w, request.Args)
+		return
+	}
+	if request.Method == "openIpMapAttribution" {
+		var args map[string]json.RawMessage
+		if json.Unmarshal(request.Args, &args) != nil || len(args) != 0 {
+			writeEnvelope(w, http.StatusOK, nil, "INVALID_INPUT", "Unexpected map attribution arguments.")
+			return
+		}
+		if h.openIpMapAttribution == nil || h.openIpMapAttribution() != nil {
+			writeEnvelope(w, http.StatusOK, nil, "UNAVAILABLE", "Could not open the IP data provider website.")
+			return
+		}
+		writeEnvelope(w, http.StatusOK, nil, "", "")
 		return
 	}
 	if request.Method == "openTimeZoneSettings" {

@@ -208,6 +208,14 @@ class MainActivity : FlutterActivity() {
                             result.error("SETTINGS_UNAVAILABLE", "Android VPN settings are unavailable.", null)
                         }
                     }
+                    "openIpMapAttribution" -> {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://db-ip.com/")))
+                            result.success(null)
+                        } catch (_: Exception) {
+                            result.error("UNAVAILABLE", "Could not open the IP data provider website.", null)
+                        }
+                    }
                     "openTimeZoneSettings" -> {
                         try {
                             startActivity(Intent(Settings.ACTION_DATE_SETTINGS))

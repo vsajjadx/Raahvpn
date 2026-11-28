@@ -55,6 +55,12 @@ func openWebViewInstallerPage() {
 	_, _, _ = windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteW").Call(0, uintptr(unsafe.Pointer(operation)), uintptr(unsafe.Pointer(address)), 0, 0, 1)
 }
 
+func openIpMapAttribution() error {
+	verb := windows.StringToUTF16Ptr("open")
+	page := windows.StringToUTF16Ptr("https://db-ip.com/")
+	return windows.ShellExecute(0, verb, page, nil, nil, windows.SW_SHOWNORMAL)
+}
+
 func openTimeZoneSettings() error {
 	verb := windows.StringToUTF16Ptr("open")
 	page := windows.StringToUTF16Ptr("ms-settings:dateandtime")
