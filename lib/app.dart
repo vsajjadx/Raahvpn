@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'core/controller.dart';
+import 'core/host_environment.dart';
 import 'core/ip_map_data.dart';
 import 'core/models.dart';
 import 'core/profile_backup.dart';
@@ -404,6 +406,14 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     _ => LogsPage(vpn: vpn),
   };
 
+  Future<void> windowAction(String action) async {
+    try {
+      await callDesktopHost('windowAction', {'action': action});
+    } catch (_) {
+      if (mounted && action != 'move') toast('Window control unavailable.');
+    }
+  }
+
   Widget windowsLayout() {
     final home = page == 0;
     final statusError = vpn.status.state == 'error' ? vpn.status.message : null;
@@ -415,34 +425,57 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
         toolbarHeight: 44,
         backgroundColor: windowsCanvas,
         surfaceTintColor: Colors.transparent,
-        leading: home
-            ? windowsMenu()
-            : IconButton(
-                tooltip: 'Back to connection',
-                icon: const Icon(Icons.arrow_back_rounded, size: 20),
-                onPressed: () => navigate(0),
+        automaticallyImplyLeading: false,
+        titleSpacing: 6,
+        title: SizedBox(
+          height: 44,
+          child: Row(
+            children: [
+              if (!home)
+                IconButton(
+                  tooltip: 'Back to connection',
+                  icon: const Icon(Icons.arrow_back_rounded, size: 20),
+                  onPressed: () => navigate(0),
+                ),
+              windowsMenu(),
+              if (home) ...[
+                if (_hasQrImagePicker(vpn))
+                  IconButton(
+                    tooltip: 'Import QR code',
+                    onPressed: canImport ? importQrFromHome : null,
+                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 20),
+                  ),
+                homeAddMenu(),
+                subscriptionRefresh(),
+              ],
+              Expanded(
+                child: vpn.desktopHost
+                    ? Listener(
+                        behavior: HitTestBehavior.opaque,
+                        onPointerDown: (event) {
+                          if (event.buttons == kPrimaryButton) {
+                            unawaited(windowAction('move'));
+                          }
+                        },
+                        child: const SizedBox.expand(),
+                      )
+                    : const SizedBox.shrink(),
               ),
-        actions: [
-          if (home) ...[
-            if (_hasQrImagePicker(vpn))
-              IconButton(
-                tooltip: 'Import QR code',
-                onPressed: canImport ? importQrFromHome : null,
-                icon: const Icon(Icons.qr_code_scanner_rounded, size: 20),
-              ),
-            homeAddMenu(),
-            subscriptionRefresh(compact: true),
-          ],
-          if (home)
-            IconButton(
-              tooltip: 'Settings',
-              onPressed: () => navigate(4),
-              icon: const Icon(Icons.tune_rounded, size: 20),
-            )
-          else
-            windowsMenu(),
-          const SizedBox(width: 6),
-        ],
+              if (vpn.desktopHost) ...[
+                IconButton(
+                  tooltip: 'Minimize window',
+                  icon: const Icon(Icons.remove_rounded, size: 19),
+                  onPressed: () => windowAction('minimize'),
+                ),
+                IconButton(
+                  tooltip: 'Close to tray',
+                  icon: const Icon(Icons.close_rounded, size: 19),
+                  onPressed: () => windowAction('close'),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
       body: SafeArea(
         child: SingleChildScrollView(
@@ -784,48 +817,23 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     ),
   );
 
-  Widget subscriptionRefresh({bool compact = false}) {
+  Widget subscriptionRefresh() {
     final subscription = vpn.selectedSubscription;
     if (subscription == null || vpn.preview) return const SizedBox.shrink();
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (subscription.usage case final usage?)
-          ConstrainedBox(
-            constraints: BoxConstraints(
-              // Reserve space for the leading menu and four toolbar buttons.
-              maxWidth: compact
-                  ? (MediaQuery.sizeOf(context).width - 256)
-                        .clamp(0.0, 110.0)
-                        .toDouble()
-                  : double.infinity,
-            ),
-            child: Tooltip(
-              message: usage.label,
-              child: Text(
-                usage.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 10, color: muted),
-              ),
-            ),
-          ),
-        IconButton(
-          tooltip: 'Refresh selected subscription',
-          icon: vpn.subscriptionsBusy
-              ? const SizedBox.square(
-                  dimension: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.sync_rounded, size: 19),
-          onPressed: !vpn.ready || vpn.busy
-              ? null
-              : () => act(() async {
-                  await vpn.refreshSubscription(subscription.id);
-                  if (mounted) toast('Subscription refreshed.');
-                }),
-        ),
-      ],
+    return IconButton(
+      tooltip: 'Refresh selected subscription',
+      icon: vpn.subscriptionsBusy
+          ? const SizedBox.square(
+              dimension: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : const Icon(Icons.sync_rounded, size: 19),
+      onPressed: !vpn.ready || vpn.busy
+          ? null
+          : () => act(() async {
+              await vpn.refreshSubscription(subscription.id);
+              if (mounted) toast('Subscription refreshed.');
+            }),
     );
   }
 
@@ -998,7 +1006,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
   Widget connectionPanel() => WindowsConnection(
     status: vpn.status,
     elapsed: elapsed(),
-    internetVerified: vpn.connectionVerified,
+    subscriptionUsage: vpn.selectedSubscription?.usage?.label,
     diagnostic: vpn.status.state == 'error'
         ? vpn.status.message
         : connected &&

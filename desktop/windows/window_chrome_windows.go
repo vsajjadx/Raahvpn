@@ -52,21 +52,17 @@ func outerWindowSize(hwnd uintptr, width, height int, dpi uint32) (int, int) {
 	if ok == 0 {
 		// A failed optional geometry call must not prevent opening the window.
 		extraHeight := 39
-		if customCaptionInstalled(hwnd) {
-			extraHeight = 16 + captionHeightDIP
+		if findWindowFrame(hwnd) != nil {
+			extraHeight = 16
 		}
 		return int(physicalPixels(width+16, dpi)), int(physicalPixels(height+extraHeight, dpi))
 	}
-	captionDelta := int32(0)
-	if customCaptionInstalled(hwnd) {
-		captionDelta = physicalPixels(captionHeightDIP, dpi)
-	}
-	return int(rect.right - rect.left), int(rect.bottom - rect.top + captionDelta)
+	return int(rect.right - rect.left), int(rect.bottom - rect.top)
 }
 
 func configureCompactWindow(window webview2.WebView) {
 	hwnd := uintptr(window.Window())
-	installCustomCaption(hwnd, func(width, height int) {
+	installWindowFrame(hwnd, func(width, height int) {
 		window.SetSize(width, height, webview2.HintMin)
 	})
 	dpi := windowDPI(hwnd)
@@ -98,7 +94,7 @@ func configureCompactWindow(window webview2.WebView) {
 }
 
 func darkNativeTitleBar(hwnd uintptr) {
-	if nativeHighContrastEnabled() {
+	if findWindowFrame(hwnd) != nil {
 		return
 	}
 	setAttribute := windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")

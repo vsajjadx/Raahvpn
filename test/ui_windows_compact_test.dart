@@ -6,6 +6,7 @@ import 'package:raah/app.dart';
 import 'package:raah/core/controller.dart';
 import 'package:raah/core/latency.dart';
 import 'package:raah/core/runtime_web.dart';
+import 'package:raah/core/subscription_response.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -26,21 +27,37 @@ void main() {
         connectionIdentityProbe: () async =>
             (countryCode: 'JP', ipAddress: '2001:db8::77'),
         publicIpProbe: () async => '192.0.2.42',
+        subscriptionFetcher: (_) async => const SubscriptionResponse(
+          'trojan://password@vpn.example.com:443#Seoul\n'
+          'trojan://password@vpn2.example.com:443#Tokyo',
+          usage: SubscriptionUsage(usedBytes: 1 << 30, totalBytes: 8 << 30),
+        ),
         latencyProbe: (_) async =>
             const LatencyResult(state: 'ok', milliseconds: 42),
       );
       await controller.initialize();
-      await controller.importProfiles(
-        'trojan://password@vpn.example.com:443#Seoul',
-      );
-      await controller.importProfiles(
-        'trojan://password@vpn2.example.com:443#Tokyo',
+      await controller.addSubscription(
+        name: 'Test subscription',
+        url: 'https://example.com/subscription',
       );
       await tester.pumpWidget(RaahApp(controller: controller));
       await tester.pumpAndSettle();
 
       expect(find.byTooltip('Connect').hitTestable(), findsOneWidget);
-      expect(find.text('Public IP  192.0.2.42'), findsOneWidget);
+      final publicIP = find.text('Public IP  192.0.2.42');
+      final usage = find.text('1 / 8 GB');
+      expect(publicIP, findsOneWidget);
+      expect(usage, findsOneWidget);
+      expect(
+        tester.getTopLeft(usage).dy,
+        greaterThan(tester.getBottomLeft(publicIP).dy),
+      );
+      expect(
+        find.ancestor(of: usage, matching: find.byType(AppBar)),
+        findsNothing,
+      );
+      expect(find.byTooltip('Settings'), findsNothing);
+      expect(find.text('Disconnected'), findsNothing);
       expect(find.text('VPN IP  2001:db8::77'), findsNothing);
       expect(find.byTooltip('Import QR code').hitTestable(), findsOneWidget);
       final add = find.byTooltip('Add profile or subscription');
@@ -60,7 +77,9 @@ void main() {
         'Switch fastest',
       );
       expect(switchFastest.hitTestable(), findsOneWidget);
-      final card = tester.getRect(find.byKey(const ValueKey('connection-card')));
+      final card = tester.getRect(
+        find.byKey(const ValueKey('connection-card')),
+      );
       final fastestRect = tester.getRect(fastest);
       final switchRect = tester.getRect(switchFastest);
       expect(fastestRect.left, card.left);
@@ -82,6 +101,7 @@ void main() {
       expect(controller.selectedProfile?.name, 'Tokyo');
       await tester.tap(find.byTooltip('Menu').hitTestable());
       await tester.pumpAndSettle();
+      expect(find.text('Settings').hitTestable(), findsOneWidget);
       await tester.tap(find.text('Apps').hitTestable());
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Back to connection').hitTestable());
@@ -96,7 +116,9 @@ void main() {
       expect(flag, findsNothing);
       await tester.tap(find.byTooltip('Connect').hitTestable());
       await tester.pumpAndSettle();
-      expect(find.text('Connected'), findsOneWidget);
+      expect(find.byKey(const ValueKey('connected-shield')), findsOneWidget);
+      expect(find.text('Connected'), findsNothing);
+      expect(find.text('Tunnel active'), findsNothing);
       expect(find.text('Public IP  192.0.2.42'), findsNothing);
       expect(find.text('VPN IP  2001:db8::77'), findsOneWidget);
       final country = find.text('Japan');

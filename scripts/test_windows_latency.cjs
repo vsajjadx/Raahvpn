@@ -152,7 +152,7 @@ async function main() {
     await page.setViewportSize({width:368,height:252});
     await page.getByRole('button',{name:'Connect',exact:true}).click();
     await page.getByText('HTTPS failed',{exact:true}).waitFor();
-    assert(await page.getByText('Tunnel active',{exact:true}).count());
+    assert(await page.getByRole('button',{name:'Disconnect',exact:true}).count());
     await page.setViewportSize({width:368,height:336});
     await page.getByText('Test fixture: HTTPS response unavailable.',{exact:true}).waitFor();
     await page.screenshot({path:path.join(project,'dist/real-delay-failed.png')});
@@ -161,7 +161,7 @@ async function main() {
     healthy=true;
     await page.getByRole('button',{name:'HTTPS failed',exact:true}).click();
     await page.getByText('87 ms',{exact:true}).waitFor();
-    assert(await page.getByText('Connected',{exact:true}).count());
+    assert(await page.getByRole('button',{name:'Disconnect',exact:true}).count());
     await page.waitForFunction(() => Array.from(document.querySelectorAll('flt-semantics')).some(
       node => (node.textContent || '').includes('Netherlands. VPN exit country.') ||
         (node.getAttribute('aria-label') || '').includes('Netherlands. VPN exit country.'),
@@ -173,7 +173,7 @@ async function main() {
     await page.waitForTimeout(250);
     await page.screenshot({path:path.join(project,'dist/real-delay-connected.png')});
     await page.getByRole('button',{name:'Disconnect',exact:true}).click();
-    await page.getByText('Disconnected',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Connect',exact:true}).waitFor();
     await page.getByText('Public IP  192.0.2.42', {exact:true}).waitFor();
     assert.equal(await page.getByText('VPN IP  2001:db8::77',{exact:true}).count(),0);
     assert.equal(await page.getByText('87 ms',{exact:true}).count(),0);

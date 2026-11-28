@@ -103,6 +103,9 @@ func main() {
 	host.pickQR = func() (*string, error) { return pickQRImage(ownerWindow.Load()) }
 	host.openTimeZoneSettings = openTimeZoneSettings
 	host.openIpMapAttribution = openIpMapAttribution
+	host.windowControl = func(action string) bool {
+		return postWindowControl(ownerWindow.Load(), action)
+	}
 	host.pickImportFile = func(backupOnly bool) (*string, error) {
 		return pickProfileFile(ownerWindow.Load(), backupOnly)
 	}
@@ -124,17 +127,19 @@ func main() {
 	}
 	window := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug: false, AutoFocus: true, DataPath: dataDirectory,
-		WindowOptions: webview2.WindowOptions{Title: "Raah VPN", Width: compactClientWidth, Height: compactClientHeight, IconId: 1, Center: true},
+		WindowOptions: webview2.WindowOptions{Title: "Raah VPN", Width: compactClientWidth, Height: compactClientHeight, IconId: 1, Center: true, InitiallyHidden: true},
 	})
 	if window == nil {
 		message("The WebView2 interface could not be opened. Check your Microsoft WebView2 Runtime installation.", false)
 		return
 	}
-	ownerWindow.Store(uintptr(window.Window()))
+	hwnd := uintptr(window.Window())
 	defer window.Destroy()
 	configureCompactWindow(window)
-	tray := installNotificationArea(uintptr(window.Window()))
+	tray := installNotificationArea(hwnd)
 	defer tray.Close()
+	ownerWindow.Store(hwnd)
 	window.Navigate(host.URL())
+	user32.NewProc("ShowWindow").Call(hwnd, 5) // SW_SHOW
 	window.Run()
 }

@@ -16,7 +16,10 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     FlutterSecureStorage.setMockInitialValues({});
     final runtime = _BlockedUiTunnel();
-    final vpn = VpnController(runtime: runtime, publicIpProbe: () async => null);
+    final vpn = VpnController(
+      runtime: runtime,
+      publicIpProbe: () async => null,
+    );
     await vpn.initialize();
     await tester.pumpWidget(RaahApp(controller: vpn));
     await tester.pumpAndSettle();
@@ -71,7 +74,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('91 ms').hitTestable(), findsOneWidget);
       expect(find.text('The HTTPS request timed out.'), findsNothing);
-      expect(find.text('Connected'), findsWidgets);
+      expect(find.byKey(const ValueKey('connected-shield')), findsOneWidget);
+      expect(find.text('Connected'), findsNothing);
       final background = find.byKey(
         const ValueKey('connection-country-background'),
       );

@@ -18,7 +18,7 @@ class WindowsConnection extends StatelessWidget {
     required this.onChoose,
     this.latency,
     this.fastestAction,
-    this.internetVerified,
+    this.subscriptionUsage,
     this.diagnostic,
     this.exitCountryCode,
     this.exitIpAddress,
@@ -30,7 +30,7 @@ class WindowsConnection extends StatelessWidget {
 
   final Widget? latency;
   final Widget? fastestAction;
-  final bool? internetVerified;
+  final String? subscriptionUsage;
   final String? diagnostic;
   final String? exitCountryCode;
   final String? exitIpAddress;
@@ -58,11 +58,10 @@ class WindowsConnection extends StatelessWidget {
     };
     final stateLabel = switch (status.state) {
       'error' || 'disconnected' when status.trafficBlocked => 'Traffic blocked',
-      'connected' => internetVerified == false ? 'Tunnel active' : 'Connected',
       'connecting' => 'Connecting…',
       'disconnecting' => 'Disconnecting…',
       'error' => 'Connection failed',
-      _ => 'Disconnected',
+      _ => null,
     };
     final powerLabel = switch (status.state) {
       'connected' => 'Disconnect',
@@ -70,19 +69,41 @@ class WindowsConnection extends StatelessWidget {
       'disconnecting' => 'Disconnecting',
       _ => profile == null ? 'Add profile' : 'Connect',
     };
-    final stateIcon = Icon(
-      connected ? Icons.verified_user_outlined : Icons.shield_outlined,
-      color: accent,
-      size: 19,
+    final foreground = connected ? const Color(0xfff1f5fb) : accent;
+    Widget readout(String text, {Color? color}) => Text(
+      text,
+      style: TextStyle(color: color ?? foreground, fontSize: 12, height: 1.18),
     );
-    final stateText = Text(
-      stateLabel,
-      style: const TextStyle(
-        color: Color(0xfff1f5fb),
-        fontSize: 24,
-        fontWeight: FontWeight.w700,
-        height: 1.18,
-      ),
+    Widget details(String? address) => Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 4,
+      children: [
+        if (stateLabel != null)
+          Text(
+            stateLabel,
+            style: TextStyle(
+              color: accent,
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        if (connected && (status.startedAt != null || latency != null))
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (status.startedAt != null) readout(elapsed, color: accent),
+              ?latency,
+            ],
+          ),
+        if (location?.verified == true) readout(location!.label, color: accent),
+        if (address != null)
+          readout(connected ? 'VPN IP  $address' : 'Public IP  $address'),
+        if (subscriptionUsage case final usage?)
+          readout(usage, color: connected ? accent : foreground),
+      ],
     );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -117,79 +138,18 @@ class WindowsConnection extends StatelessWidget {
                   child: Row(
                     children: [
                       Expanded(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            if (connected)
-                              Row(
-                                children: [
-                                  stateIcon,
-                                  const SizedBox(width: 6),
-                                  Expanded(child: stateText),
-                                ],
-                              )
-                            else ...[
-                              stateIcon,
-                              const SizedBox(height: 5),
-                              stateText,
-                            ],
-                            if (connected)
-                              Wrap(
-                                spacing: 6,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  if (status.startedAt != null)
-                                    Text(
-                                      elapsed,
-                                      style: TextStyle(
-                                        color: accent,
-                                        fontSize: 12,
-                                      ),
-                                    ),
-                                  ?latency,
-                                ],
-                              ),
-                            if (connected && location?.verified == true)
-                              Text(
-                                location!.label,
-                                style: TextStyle(
-                                  color: accent,
-                                  fontSize: 12,
-                                  height: 1.18,
-                                ),
-                              ),
-                            if (connected && exitIpAddress != null)
-                              Text(
-                                'VPN IP  $exitIpAddress',
-                                style: const TextStyle(
-                                  color: Color(0xfff1f5fb),
-                                  fontSize: 12,
-                                  height: 1.18,
-                                ),
-                              ),
-                            if (status.state == 'disconnected' &&
-                                publicIp != null)
-                              FutureBuilder<String?>(
+                        child:
+                            status.state == 'disconnected' && publicIp != null
+                            ? FutureBuilder<String?>(
                                 future: publicIp,
-                                builder: (context, snapshot) {
-                                  final address = snapshot.data;
-                                  if (address == null ||
-                                      snapshot.connectionState !=
-                                          ConnectionState.done) {
-                                    return const SizedBox.shrink();
-                                  }
-                                  return Text(
-                                    'Public IP  $address',
-                                    style: TextStyle(
-                                      color: accent,
-                                      fontSize: 12,
-                                    ),
-                                  );
-                                },
-                              ),
-                          ],
-                        ),
+                                builder: (context, snapshot) => details(
+                                  snapshot.connectionState ==
+                                          ConnectionState.done
+                                      ? snapshot.data
+                                      : null,
+                                ),
+                              )
+                            : details(connected ? exitIpAddress : null),
                       ),
                       const SizedBox(width: 10),
                       SizedBox.square(
@@ -198,7 +158,7 @@ class WindowsConnection extends StatelessWidget {
                           tooltip: powerLabel,
                           style: IconButton.styleFrom(
                             backgroundColor: connected
-                                ? const Color(0xff8ff6d2)
+                                ? Colors.transparent
                                 : const Color(0xfff18b93),
                             foregroundColor: const Color(0xff122735),
                             disabledBackgroundColor: const Color(0xff2c3d50),
@@ -213,6 +173,14 @@ class WindowsConnection extends StatelessWidget {
                                         ? accent
                                         : const Color(0xff122735),
                                     strokeWidth: 2,
+                                  ),
+                                )
+                              : connected
+                              ? const SizedBox.square(
+                                  key: ValueKey('connected-shield'),
+                                  dimension: 53,
+                                  child: CustomPaint(
+                                    painter: _ConnectedShield(),
                                   ),
                                 )
                               : const Icon(
@@ -343,6 +311,62 @@ class WindowsConnection extends StatelessWidget {
       ],
     );
   }
+}
+
+class _ConnectedShield extends CustomPainter {
+  const _ConnectedShield();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.scale(size.width / 54, size.height / 54);
+    final shield = Path()
+      ..moveTo(25, 3)
+      ..quadraticBezierTo(27, 2, 29, 3)
+      ..quadraticBezierTo(38, 8, 47, 9)
+      ..quadraticBezierTo(49, 9.5, 49, 12)
+      ..lineTo(48, 26)
+      ..quadraticBezierTo(47, 41, 29, 51)
+      ..quadraticBezierTo(27, 52, 25, 51)
+      ..quadraticBezierTo(7, 41, 6, 26)
+      ..lineTo(5, 12)
+      ..quadraticBezierTo(5, 9.5, 7, 9)
+      ..quadraticBezierTo(16, 8, 25, 3)
+      ..close();
+    canvas.drawShadow(shield, const Color(0xff081c17), 4, false);
+    canvas.drawPath(
+      shield,
+      Paint()
+        ..shader = const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xffb3ffe1), Color(0xff57d6aa)],
+        ).createShader(const Rect.fromLTWH(5, 2, 44, 50)),
+    );
+    canvas.drawPath(
+      shield,
+      Paint()
+        ..color = const Color(0xffb9ffe5)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.1,
+    );
+    canvas.drawPath(
+      Path()
+        ..moveTo(17, 27)
+        ..lineTo(24, 34)
+        ..lineTo(37, 21),
+      Paint()
+        ..color = const Color(0xff10382c)
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..strokeWidth = 4,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _ConnectedShield oldDelegate) => false;
 }
 
 class _SignalContours extends CustomPainter {

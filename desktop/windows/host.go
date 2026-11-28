@@ -62,6 +62,7 @@ type desktopHost struct {
 	pickShareDestination func(string) (*string, error)
 	openTimeZoneSettings func() error
 	openIpMapAttribution func() error
+	windowControl        func(string) bool
 	client               *http.Client
 }
 
@@ -240,6 +241,24 @@ func (h *desktopHost) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.Method == "saveSharedEntry" {
 		h.saveSharedEntry(ctx, w, request.Args)
+		return
+	}
+	if request.Method == "windowAction" {
+		var args map[string]string
+		if json.Unmarshal(request.Args, &args) != nil || len(args) != 1 {
+			writeEnvelope(w, http.StatusOK, nil, "INVALID_INPUT", "Invalid window command.")
+			return
+		}
+		action := args["action"]
+		if action != "move" && action != "minimize" && action != "close" {
+			writeEnvelope(w, http.StatusOK, nil, "INVALID_INPUT", "Invalid window command.")
+			return
+		}
+		if h.windowControl == nil || !h.windowControl(action) {
+			writeEnvelope(w, http.StatusOK, nil, "UNAVAILABLE", "Window controls are unavailable.")
+			return
+		}
+		writeEnvelope(w, http.StatusOK, true, "", "")
 		return
 	}
 	if request.Method == "openIpMapAttribution" {
