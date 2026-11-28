@@ -22,15 +22,19 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       FlutterSecureStorage.setMockInitialValues({});
       final runtime = _TestTunnel();
+      var usedGiB = 1;
       final controller = VpnController(
         runtime: runtime,
         connectionIdentityProbe: () async =>
             (countryCode: 'JP', ipAddress: '2001:db8::77'),
         publicIpProbe: () async => '192.0.2.42',
-        subscriptionFetcher: (_) async => const SubscriptionResponse(
+        subscriptionFetcher: (_) async => SubscriptionResponse(
           'trojan://password@vpn.example.com:443#Seoul\n'
           'trojan://password@vpn2.example.com:443#Tokyo',
-          usage: SubscriptionUsage(usedBytes: 1 << 30, totalBytes: 8 << 30),
+          usage: SubscriptionUsage(
+            usedBytes: usedGiB << 30,
+            totalBytes: 8 << 30,
+          ),
         ),
         latencyProbe: (_) async =>
             const LatencyResult(state: 'ok', milliseconds: 42),
@@ -45,9 +49,23 @@ void main() {
 
       expect(find.byTooltip('Connect').hitTestable(), findsOneWidget);
       final publicIP = find.text('Public IP  192.0.2.42');
-      final usage = find.text('1 / 8 GB');
+      final usage = find.text('Used 1 GB');
+      final remaining = find.text('Remaining 7 GB');
+      final total = find.text('Total 8 GB');
       expect(publicIP, findsOneWidget);
       expect(usage, findsOneWidget);
+      expect(
+        tester.getCenter(usage).dx,
+        lessThan(tester.getCenter(remaining).dx),
+      );
+      expect(
+        tester.getCenter(remaining).dx,
+        lessThan(tester.getCenter(total).dx),
+      );
+      LinearProgressIndicator meter() =>
+          tester.widget(find.byType(LinearProgressIndicator));
+      expect(meter().value, 1 / 8);
+      final initialColor = meter().valueColor!.value!;
       expect(
         tester.getTopLeft(usage).dy,
         greaterThan(tester.getBottomLeft(publicIP).dy),
@@ -56,6 +74,24 @@ void main() {
         find.ancestor(of: usage, matching: find.byType(AppBar)),
         findsNothing,
       );
+      usedGiB = 7;
+      await tester.pump(const Duration(minutes: 59));
+      expect(find.text('Used 1 GB'), findsOneWidget);
+      await tester.pump(const Duration(minutes: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('Used 7 GB'), findsOneWidget);
+      expect(find.text('Remaining 1 GB'), findsOneWidget);
+      expect(meter().value, 7 / 8);
+      expect(meter().valueColor!.value!.r, greaterThan(initialColor.r));
+      usedGiB = 8;
+      await tester.tap(
+        find.byTooltip('Refresh selected subscription').hitTestable(),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Remaining 0 B'), findsOneWidget);
+      expect(meter().value, 1);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
       expect(find.byTooltip('Settings'), findsNothing);
       expect(find.text('Disconnected'), findsNothing);
       expect(find.text('VPN IP  2001:db8::77'), findsNothing);
@@ -123,6 +159,11 @@ void main() {
       expect(find.text('VPN IP  2001:db8::77'), findsOneWidget);
       final country = find.text('Japan');
       final timer = find.textContaining(RegExp(r'^\d{2}:\d{2}:\d{2}$'));
+      final ping = find.text('42 ms');
+      expect(
+        tester.getTopLeft(ping).dy,
+        greaterThan(tester.getTopLeft(timer).dy),
+      );
       expect(country, findsOneWidget);
       expect(
         tester.getTopLeft(country).dy,

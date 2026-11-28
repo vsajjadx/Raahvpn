@@ -107,6 +107,8 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
   late final VpnController vpn;
   final scaffold = GlobalKey<ScaffoldState>();
   Timer? timer;
+  Timer? _usageTimer;
+  bool _usageInForeground = true;
   int page = 0;
   String query = '';
   int _serverPage = 0;
@@ -167,10 +169,16 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
     timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && connected) setState(() {});
     });
+    _usageTimer = Timer.periodic(const Duration(hours: 1), (_) {
+      if (_usageInForeground && page == 0) {
+        unawaited(vpn.refreshSelectedSubscriptionUsage());
+      }
+    });
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _usageInForeground = state == AppLifecycleState.resumed;
     vpn.setProbeForeground(
       state == AppLifecycleState.resumed,
       allowBackgroundFailover:
@@ -215,6 +223,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
   @override
   void dispose() {
     timer?.cancel();
+    _usageTimer?.cancel();
     _stopListeningForFiles();
     WidgetsBinding.instance.removeObserver(this);
     vpn.setProbeForeground(false);
@@ -1006,7 +1015,7 @@ class _VpnHomeState extends State<VpnHome> with WidgetsBindingObserver {
   Widget connectionPanel() => WindowsConnection(
     status: vpn.status,
     elapsed: elapsed(),
-    subscriptionUsage: vpn.selectedSubscription?.usage?.label,
+    subscriptionUsage: vpn.selectedSubscriptionUsage,
     diagnostic: vpn.status.state == 'error'
         ? vpn.status.message
         : connected &&

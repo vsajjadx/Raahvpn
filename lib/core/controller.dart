@@ -715,6 +715,8 @@ class VpnController extends ChangeNotifier {
   final Future<SubscriptionResponse> Function(String) _subscriptionFetcher;
   List<VpnSubscription> _subscriptions = [];
   bool _subscriptionsBusy = false;
+  bool _readingUsage = false;
+  final _liveUsage = Expando<SubscriptionUsage>();
   Map<String, dynamic> _protection = {
     'supported': false,
     'enabled': false,
@@ -761,6 +763,13 @@ class VpnController extends ChangeNotifier {
   VpnSubscription? get selectedSubscription => _subscriptions
       .where((subscription) => subscription.profileIds.contains(_selectedId))
       .firstOrNull;
+  SubscriptionUsage? get selectedSubscriptionUsage {
+    final subscription = selectedSubscription;
+    return subscription == null
+        ? null
+        : _liveUsage[subscription] ?? subscription.usage;
+  }
+
   VpnSettings get settings => _settings;
   VpnStatus get status => _status;
   EngineCapabilities get capabilities => _capabilities;
@@ -1662,7 +1671,7 @@ class VpnController extends ChangeNotifier {
   }
 
   String exportDiagnostics() => const JsonEncoder.withIndent('  ').convert({
-    'appVersion': '0.3.41',
+    'appVersion': '0.3.42',
     'platform': preview
         ? 'browser'
         : desktopHost
@@ -1809,6 +1818,32 @@ class VpnController extends ChangeNotifier {
       throw const FormatException('Subscription not found.');
     }
     await _replaceSubscription(subscription);
+  }
+
+  Future<void> refreshSelectedSubscriptionUsage() async {
+    if (_disposed || !_ready || busy || preview || _readingUsage) return;
+    final subscription = selectedSubscription;
+    if (subscription == null) return;
+    _readingUsage = true;
+    try {
+      final usage = (await _subscriptionFetcher(subscription.url)).usage;
+      if (_disposed ||
+          usage == null ||
+          !identical(selectedSubscription, subscription)) {
+        return;
+      }
+      final previous = _liveUsage[subscription] ?? subscription.usage;
+      if (usage.usedBytes == previous?.usedBytes &&
+          usage.totalBytes == previous?.totalBytes) {
+        return;
+      }
+      _liveUsage[subscription] = usage;
+      _notify();
+    } catch (_) {
+      // Keep the last provider report until a later refresh succeeds.
+    } finally {
+      _readingUsage = false;
+    }
   }
 
   Future<void> _replaceSubscription(

@@ -3,8 +3,10 @@ import 'package:material_ui/material_ui.dart';
 import '../core/ip_map_data.dart';
 import '../core/models.dart';
 import '../core/runtime_types.dart';
+import '../core/subscription_response.dart';
 import 'ip_location_map.dart';
 import 'server_location.dart';
+import 'subscription_meter.dart';
 
 const windowsCanvas = Color(0xff10161f);
 
@@ -30,7 +32,7 @@ class WindowsConnection extends StatelessWidget {
 
   final Widget? latency;
   final Widget? fastestAction;
-  final String? subscriptionUsage;
+  final SubscriptionUsage? subscriptionUsage;
   final String? diagnostic;
   final String? exitCountryCode;
   final String? exitIpAddress;
@@ -88,21 +90,12 @@ class WindowsConnection extends StatelessWidget {
               fontWeight: FontWeight.w700,
             ),
           ),
-        if (connected && (status.startedAt != null || latency != null))
-          Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              if (status.startedAt != null) readout(elapsed, color: accent),
-              ?latency,
-            ],
-          ),
+        if (connected && status.startedAt != null)
+          readout(elapsed, color: accent),
+        if (connected && latency != null) latency!,
         if (location?.verified == true) readout(location!.label, color: accent),
         if (address != null)
           readout(connected ? 'VPN IP  $address' : 'Public IP  $address'),
-        if (subscriptionUsage case final usage?)
-          readout(usage, color: connected ? accent : foreground),
       ],
     );
     return Column(
@@ -130,67 +123,83 @@ class WindowsConnection extends StatelessWidget {
               painter: _SignalContours(accent),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 118),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 14,
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child:
-                            status.state == 'disconnected' && publicIp != null
-                            ? FutureBuilder<String?>(
-                                future: publicIp,
-                                builder: (context, snapshot) => details(
-                                  snapshot.connectionState ==
-                                          ConnectionState.done
-                                      ? snapshot.data
-                                      : null,
-                                ),
-                              )
-                            : details(connected ? exitIpAddress : null),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: subscriptionUsage == null ? 14 : 10,
                       ),
-                      const SizedBox(width: 10),
-                      SizedBox.square(
-                        dimension: 62,
-                        child: IconButton(
-                          tooltip: powerLabel,
-                          style: IconButton.styleFrom(
-                            backgroundColor: connected
-                                ? Colors.transparent
-                                : const Color(0xfff18b93),
-                            foregroundColor: const Color(0xff122735),
-                            disabledBackgroundColor: const Color(0xff2c3d50),
-                            disabledForegroundColor: const Color(0xffaec2d9),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child:
+                                status.state == 'disconnected' &&
+                                    publicIp != null
+                                ? FutureBuilder<String?>(
+                                    future: publicIp,
+                                    builder: (context, snapshot) => details(
+                                      snapshot.connectionState ==
+                                              ConnectionState.done
+                                          ? snapshot.data
+                                          : null,
+                                    ),
+                                  )
+                                : details(connected ? exitIpAddress : null),
                           ),
-                          onPressed: onPower,
-                          icon: status.isBusy
-                              ? SizedBox.square(
-                                  dimension: 22,
-                                  child: CircularProgressIndicator(
-                                    color: onPower == null
-                                        ? accent
-                                        : const Color(0xff122735),
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : connected
-                              ? const SizedBox.square(
-                                  key: ValueKey('connected-shield'),
-                                  dimension: 53,
-                                  child: CustomPaint(
-                                    painter: _ConnectedShield(),
-                                  ),
-                                )
-                              : const Icon(
-                                  Icons.power_settings_new_rounded,
-                                  size: 32,
+                          const SizedBox(width: 10),
+                          SizedBox.square(
+                            dimension: 62,
+                            child: IconButton(
+                              tooltip: powerLabel,
+                              style: IconButton.styleFrom(
+                                backgroundColor: connected
+                                    ? Colors.transparent
+                                    : const Color(0xfff18b93),
+                                foregroundColor: const Color(0xff122735),
+                                disabledBackgroundColor: const Color(
+                                  0xff2c3d50,
                                 ),
-                        ),
+                                disabledForegroundColor: const Color(
+                                  0xffaec2d9,
+                                ),
+                              ),
+                              onPressed: onPower,
+                              icon: status.isBusy
+                                  ? SizedBox.square(
+                                      dimension: 22,
+                                      child: CircularProgressIndicator(
+                                        color: onPower == null
+                                            ? accent
+                                            : const Color(0xff122735),
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : connected
+                                  ? const SizedBox.square(
+                                      key: ValueKey('connected-shield'),
+                                      dimension: 53,
+                                      child: CustomPaint(
+                                        painter: _ConnectedShield(),
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.power_settings_new_rounded,
+                                      size: 32,
+                                    ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    ),
+                    if (subscriptionUsage case final usage?)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+                        child: SubscriptionMeter(usage: usage),
+                      ),
+                  ],
                 ),
               ),
             ),

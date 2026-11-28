@@ -81,27 +81,40 @@ class SubscriptionUsage {
     );
   }
 
-  String get label {
-    const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-    final total = totalBytes;
-    var magnitude = total != null && total > usedBytes ? total : usedBytes;
+  static const _units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+
+  static (int unit, int divisor) _scale(int magnitude) {
     var unit = 0;
     var divisor = 1;
-    while (magnitude >= 1024 && unit < units.length - 1) {
+    while (magnitude >= 1024 && unit < _units.length - 1) {
       magnitude ~/= 1024;
       divisor *= 1024;
       unit++;
     }
-    String count(int bytes) {
-      final fixed = (bytes / divisor).toStringAsFixed(unit == 0 ? 0 : 2);
-      if (unit == 0) return fixed;
-      return fixed
-          .replaceFirst(RegExp(r'0+$'), '')
-          .replaceFirst(RegExp(r'\.$'), '');
-    }
+    return (unit, divisor);
+  }
 
+  static String _count(int bytes, int divisor, int unit) {
+    final fixed = (bytes / divisor).toStringAsFixed(unit == 0 ? 0 : 2);
+    if (unit == 0) return fixed;
+    return fixed
+        .replaceFirst(RegExp(r'0+$'), '')
+        .replaceFirst(RegExp(r'\.$'), '');
+  }
+
+  static String formatBytes(int bytes) {
+    final (unit, divisor) = _scale(bytes);
+    return '${_count(bytes, divisor, unit)} ${_units[unit]}';
+  }
+
+  String get label {
+    final total = totalBytes;
+    final (unit, divisor) = _scale(
+      total != null && total > usedBytes ? total : usedBytes,
+    );
+    final used = _count(usedBytes, divisor, unit);
     return total == null
-        ? '${count(usedBytes)} ${units[unit]} used'
-        : '${count(usedBytes)} / ${count(total)} ${units[unit]}';
+        ? '$used ${_units[unit]} used'
+        : '$used / ${_count(total, divisor, unit)} ${_units[unit]}';
   }
 }
