@@ -259,7 +259,10 @@ class ConfigBuilder {
         'Use imported DNS tags that do not start with raah-.',
       );
     }
+    final defaultResolver = route['default_domain_resolver'];
     if ({_serverDns, _bootstrapDns}.contains(dnsMap['final']) ||
+        defaultResolver == _serverDns ||
+        (defaultResolver is Map && defaultResolver['server'] == _serverDns) ||
         _usesBootstrapDns(dnsMap['rules']) ||
         _usesBootstrapDns(route['rules'])) {
       throw const FormatException(
@@ -298,7 +301,11 @@ class ConfigBuilder {
     var usesNetworkDns = false;
     for (final node in outbounds) {
       final server = node['server'];
-      if (node['type'] == 'vless' &&
+      final detour = node['detour'];
+      // Only the first hop needs the device resolver. A chained proxy can
+      // resolve its server through the preceding proxy.
+      if ((node['type'] == 'vless' || node['type'] == 'shadowsocks') &&
+          (detour == null || detour == '') &&
           server is String &&
           !server.contains(':') &&
           !RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(server) &&

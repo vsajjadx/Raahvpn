@@ -305,6 +305,12 @@ void main() {
             'rules': [{'domain_suffix': ['example.net'], 'server': 'raah-bootstrap'}],
           },
         },
+        {'route': {'default_domain_resolver': 'raah-server-dns'}},
+        {
+          'route': {
+            'default_domain_resolver': {'server': 'raah-server-dns'},
+          },
+        },
       ]) {
         final profile = vless();
         expect(
@@ -381,25 +387,85 @@ void main() {
       expect(servers[1]['server'], '1.1.1.1');
       expect((c['route'] as Map)['default_domain_resolver'], 'raah-bootstrap');
     });
-    test('named VLESS servers can use network DNS while app DNS stays in the tunnel', () {
-      for (final platform in ['android', 'windows']) {
-        final c = ConfigBuilder.build(
-          vless(),
-          const VpnSettings(),
-          platform: platform,
+    test(
+      'named VLESS and Shadowsocks resolve only the server on network DNS',
+      () {
+        final credentials = base64Url.encode(
+          utf8.encode('chacha20-ietf-poly1305:fixture'),
         );
-        final nodes = c['outbounds'] as List;
-        final dns = c['dns'] as Map;
-        expect(nodes.first['domain_resolver'], 'raah-server-dns');
-        expect(dns['final'], 'raah-dns');
-        final servers = dns['servers'] as List;
-        expect(
-          servers.singleWhere((server) => server['tag'] == 'raah-server-dns'),
-          {'tag': 'raah-server-dns', 'type': 'local'},
-        );
-        expect(servers.first['detour'], 'proxy');
-      }
-    });
+        final ss = ProfileImporter.parse(
+          'ss://$credentials@ss.example.com:8443',
+        ).single;
+        for (final platform in ['android', 'windows']) {
+          for (final profile in [vless(), ss]) {
+            final config = ConfigBuilder.build(
+              profile,
+              const VpnSettings(),
+              platform: platform,
+            );
+            final nodes = config['outbounds'] as List;
+            final dns = config['dns'] as Map;
+            expect(
+              nodes.first['domain_resolver'],
+              'raah-server-dns',
+              reason: '$platform ${profile.protocol}',
+            );
+            expect(dns['final'], 'raah-dns');
+            final servers = dns['servers'] as List;
+            expect(
+              servers.singleWhere(
+                (server) => server['tag'] == 'raah-server-dns',
+              ),
+              {'tag': 'raah-server-dns', 'type': 'local'},
+            );
+            expect(servers.first['detour'], 'proxy');
+            expect(
+              (config['route'] as Map)['default_domain_resolver'],
+              'raah-bootstrap',
+            );
+          }
+        }
+
+        final node = (ss.config['outbounds'] as List).single as Map;
+        for (final override in [
+          {'server': '192.0.2.5'},
+          {'domain_resolver': 'provider'},
+          {'detour': 'another-proxy'},
+        ]) {
+          final profile = VpnProfile.fromJson({
+            ...ss.toJson(),
+            'config': {
+              'outbounds': [
+                {...node, ...override},
+                if (override['detour'] case final String tag)
+                  {...node, 'tag': tag, 'server': '192.0.2.6'},
+              ],
+              if (override['domain_resolver'] == 'provider')
+                'dns': {
+                  'servers': [
+                    {'tag': 'provider', 'type': 'hosts'},
+                  ],
+                },
+            },
+          });
+          final config = ConfigBuilder.build(
+            profile,
+            const VpnSettings(),
+            platform: 'android',
+          );
+          expect(
+            (config['outbounds'] as List).first['domain_resolver'],
+            override['domain_resolver'],
+          );
+          expect(
+            (config['dns'] as Map)['servers'].any(
+              (server) => server['tag'] == 'raah-server-dns',
+            ),
+            isFalse,
+          );
+        }
+      },
+    );
 
     test('include mode bypasses only nonmatching Windows processes', () {
       final c = ConfigBuilder.build(
