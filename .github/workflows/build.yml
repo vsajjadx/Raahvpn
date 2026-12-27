@@ -126,7 +126,15 @@ jobs:
       - name: Build native helper for alternate Flutter runner
         working-directory: native/windows-runtime
         run: go build -buildvcs=false -trimpath -ldflags '-H windowsgui -s -w' -o ../../windows/raah-runtime.exe .
-      - run: flutter build windows --release
+      - name: flutter build windows
+        shell: bash
+        run: |
+          if ! flutter build windows --release > step.log 2>&1; then
+            cat step.log
+            msg=$(grep -iE -A2 "error|fail|undefined|cannot" step.log | cut -c1-220 | head -40 | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Win::$msg"
+            exit 1
+          fi
       - name: Include licenses and instructions
         shell: pwsh
         run: |
@@ -174,7 +182,14 @@ jobs:
       - name: Build pinned libbox with all configured protocol tags for both 64-bit ABIs
         env:
           RAAH_ANDROID_TARGET: android/arm64,android/amd64
-        run: bash scripts/build_android_core.sh
+        shell: bash
+        run: |
+          if ! bash scripts/build_android_core.sh > step.log 2>&1; then
+            cat step.log
+            msg=$(grep -iE -A2 "error|fail|undefined|cannot" step.log | cut -c1-220 | head -40 | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Droid::$msg"
+            exit 1
+          fi
       - name: Build development-signed dual-ABI APK
         run: flutter build apk --release --target-platform android-arm64,android-x64
       - uses: actions/upload-artifact@v4
