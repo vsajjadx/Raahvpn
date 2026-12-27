@@ -31,7 +31,14 @@ jobs:
           cache: false
       - run: flutter pub get
       - run: flutter analyze
-      - run: flutter test
+      - name: flutter test
+        run: |
+          if ! flutter test --reporter expanded > test.log 2>&1; then
+            cat test.log
+            msg=$(grep -A6 -E "EXCEPTION CAUGHT|Expected:|\[E\]" test.log | cut -c1-160 | head -70 | tail -c 3800 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Tests::$msg"
+            exit 1
+          fi
       - name: Test authenticated desktop bridge
         working-directory: desktop/windows
         run: go test -race ./...
