@@ -3,7 +3,8 @@ name: Build Raah
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches: [main, master, 'claude/**']
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -168,3 +169,26 @@ jobs:
             docs/
             assets/fonts/OFL.txt
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows-portable
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: raah-windows-x64-portable-unsigned
+          path: Raah VPN
+      - name: Package and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          zip -qr "raah-$version-windows-x64.zip" "Raah VPN"
+          sha256sum "raah-$version-windows-x64.zip" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "raah-$version-windows-x64.zip" SHA256SUMS.txt --title "Raah VPN $version" \
+            --notes "Windows x64 portable. Hover tooltips removed; faster server testing (6 at once) and quicker connection readiness."
