@@ -101,6 +101,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      # keep LF line endings: CRLF checkouts make the engine patches fail to apply
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
@@ -158,9 +160,11 @@ jobs:
         with:
           go-version: '1.25.5'
           cache: false
-      - uses: android-actions/setup-android@v3
       - name: Install Android toolchain
-        run: sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.0.13004108' 'ndk;28.2.13676358'
+        run: |
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdk" --licenses > /dev/null || true
+          "$sdk" 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.0.13004108' 'ndk;28.2.13676358'
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
