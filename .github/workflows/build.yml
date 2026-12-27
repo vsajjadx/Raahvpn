@@ -98,7 +98,7 @@ jobs:
 
   windows-flutter:
     needs: check
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
       # keep LF line endings: CRLF checkouts make the engine patches fail to apply
@@ -129,9 +129,9 @@ jobs:
       - name: flutter build windows
         shell: bash
         run: |
-          if ! flutter build windows --release -v > step.log 2>&1; then
+          if ! flutter build windows --release > step.log 2>&1; then
             cat step.log
-            msg=$(grep -iE -B4 -A4 "mt\.exe|mt :|manifest|LNK" step.log | cut -c1-250 | head -50 | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            msg=$(grep -E "error [A-Z]+[0-9]+|mt : |fatal" step.log | cut -c1-300 | head -30 | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error title=Win::$msg"
             exit 1
           fi
@@ -172,7 +172,7 @@ jobs:
         run: |
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdk" --licenses > /dev/null || true
-          "$sdk" 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.0.13004108' 'ndk;28.2.13676358'
+          "$sdk" 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.0.13004108' 'ndk;28.2.13676358' 'ndk;29.0.14206865'
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -182,6 +182,8 @@ jobs:
       - name: Build pinned libbox with all configured protocol tags for both 64-bit ABIs
         env:
           RAAH_ANDROID_TARGET: android/arm64,android/amd64
+          # the prebuilt libcronet needs a newer linker than NDK r28 ships
+          ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/29.0.14206865
         shell: bash
         run: |
           if ! bash scripts/build_android_core.sh > step.log 2>&1; then
