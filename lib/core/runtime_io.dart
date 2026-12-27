@@ -530,7 +530,7 @@ class WindowsVpnRuntime implements VpnRuntime {
           );
           return _current;
         }
-        await Future<void>.delayed(const Duration(milliseconds: 150));
+        await Future<void>.delayed(const Duration(milliseconds: 40));
       }
       _coreFailure ??= 'The VPN engine was not ready in time.';
       throw const _CoreStartFailure();

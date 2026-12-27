@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-var candidateProbeSlots = make(chan struct{}, 2)
+var candidateProbeSlots = make(chan struct{}, 6)
 
 func (e *Engine) probeCandidateLatency(ctx context.Context, raw string) LatencyResult {
 	failed := LatencyResult{Kind: "https", State: "failed", Message: "The server HTTPS latency check failed."}

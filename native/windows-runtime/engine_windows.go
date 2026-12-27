@@ -371,7 +371,7 @@ func (e *Engine) connect(ctx context.Context, args ConnectArgs, replacing bool) 
 	client := &http.Client{Transport: transport, Timeout: 1500 * time.Millisecond}
 	startupDeadline := time.NewTimer(30 * time.Second)
 	defer startupDeadline.Stop()
-	ticker := time.NewTicker(150 * time.Millisecond)
+	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {

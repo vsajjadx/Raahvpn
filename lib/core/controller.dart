@@ -75,8 +75,9 @@ class VpnController extends ChangeNotifier {
   IpMapScene? _exitMapScene;
   IpMapScene? get exitMapScene => _exitMapScene;
   final Map<String, (VpnProfile, LatencyResult)> _profileLatency = {};
-  // Windows has two candidate slots. Android shares three workers with live probes.
-  static const int _candidateProbeLimit = 2;
+  // Windows has six candidate slots. Android shares three workers with live probes.
+  static int get _candidateProbeLimit =>
+      defaultTargetPlatform == TargetPlatform.windows ? 6 : 2;
   final Map<String, (VpnProfile, Future<LatencyResult>)> _pendingLatency = {};
   (int, Future<LatencyResult>)? _pendingConnectionLatency;
   LatencyResult? _connectionLatency;

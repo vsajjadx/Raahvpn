@@ -93,6 +93,9 @@ class RaahApp extends StatelessWidget {
         ),
       ),
     ),
+    // Hover bubbles are turned off everywhere; labels remain for screen readers.
+    builder: (context, child) =>
+        TooltipVisibility(visible: false, child: child!),
     home: VpnHome(controller: controller),
   );
 }
