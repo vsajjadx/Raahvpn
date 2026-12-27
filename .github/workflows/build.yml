@@ -129,9 +129,9 @@ jobs:
       - name: flutter build windows
         shell: bash
         run: |
-          if ! flutter build windows --release > step.log 2>&1; then
+          if ! flutter build windows --release -v > step.log 2>&1; then
             cat step.log
-            msg=$(grep -iE -A2 "error|fail|undefined|cannot" step.log | cut -c1-220 | head -40 | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            msg=$(grep -iE -B4 -A4 "mt\.exe|mt :|manifest|LNK" step.log | cut -c1-250 | head -50 | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error title=Win::$msg"
             exit 1
           fi
@@ -186,7 +186,7 @@ jobs:
         run: |
           if ! bash scripts/build_android_core.sh > step.log 2>&1; then
             cat step.log
-            msg=$(grep -iE -A2 "error|fail|undefined|cannot" step.log | cut -c1-220 | head -40 | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            msg=$(tail -n 30 step.log | cut -c1-220 | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error title=Droid::$msg"
             exit 1
           fi
