@@ -62,6 +62,11 @@ class RaahApp extends StatelessWidget {
         bodySmall: TextStyle(color: muted, height: 1.6),
       ),
       dividerColor: line,
+      // No hover or long-press bubbles; the labels remain for screen readers.
+      tooltipTheme: const TooltipThemeData(
+        waitDuration: Duration(days: 1),
+        triggerMode: TooltipTriggerMode.manual,
+      ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: canvas,
@@ -93,9 +98,6 @@ class RaahApp extends StatelessWidget {
         ),
       ),
     ),
-    // Hover bubbles are turned off everywhere; labels remain for screen readers.
-    builder: (context, child) =>
-        TooltipVisibility(visible: false, child: child!),
     home: VpnHome(controller: controller),
   );
 }
